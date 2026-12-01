@@ -49,18 +49,29 @@ public sealed class HlsVariantProbeTests
         using var listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
         var endpoint = (IPEndPoint)listener.LocalEndpoint;
         var uri = new Uri($"http://127.0.0.1:{endpoint.Port}/silent.m3u8");
-        var server = Task.Run(async () =>
-        {
-            using var client = await listener.AcceptTcpClientAsync(cancellation.Token);
-            try { await Task.Delay(Timeout.Infinite, cancellation.Token); }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-        }, cancellation.Token);
+        var server = WaitSilentlyAsync();
         var clock = Stopwatch.StartNew();
         try
         {
             Assert.Equal(uri, await HlsVariantResolver.ResolveAsync(uri, 3, cancellation.Token));
             Assert.InRange(clock.Elapsed.TotalSeconds, 0, 2);
         }
-        finally { await cancellation.CancelAsync(); listener.Stop(); await server; }
+        finally
+        {
+            await cancellation.CancelAsync();
+            await server;
+        }
+
+        async Task WaitSilentlyAsync()
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync(cancellation.Token);
+                await Task.Delay(Timeout.Infinite, cancellation.Token);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+            }
+        }
     }
 }
