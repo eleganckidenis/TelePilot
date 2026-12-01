@@ -1803,6 +1803,78 @@ public sealed class MainWindowPlaybackNavigationTests
         Assert.Equal(100, viewModel.Volume);
     }
 
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QueuedPlaybackUpdatesDoNotTouchTheViewModelAfterDisposal(bool audioOnly)
+    {
+        var source = new PlaylistSource(PlaylistSourceId.New(), "Test playlist", PlaylistSourceKind.File, "test.m3u");
+        var channel = new Channel(ChannelId.New(), source.Id, "Synthetic channel", "https://example.test/1");
+        var playback = new ControllablePlaybackService();
+        using var httpClient = new HttpClient();
+        using var epg = new XmlTvEpgService(httpClient);
+        using var model = new MainWindowViewModel(
+            new FixedPlaylistService(PlaylistLoadResult.Success(new PlaylistParseResult(new PlaylistHeader(), [channel], [], "UTF-8", 0))),
+            new FixedPlaylistSourceStore(source), playback, epg, new NoOpWindowService(),
+            new RecordingAccessibleStatusService(), new FocusCoordinator());
+        await model.InitializeAsync();
+
+        var playing = PlaybackSnapshot.Initial with
+        {
+            State = PlaybackState.Playing, ChannelId = channel.Id, ChannelName = channel.Name,
+        };
+        playback.Publish(playing);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(channel.Name, model.CurrentChannelName);
+
+        var queued = audioOnly ? playing with { Volume = 42 } : playing with { State = PlaybackState.Paused };
+        playback.Publish(queued);
+        model.Dispose();
+        epg.Dispose();
+
+        var changes = new List<string?>();
+        model.PropertyChanged += (_, args) => changes.Add(args.PropertyName);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Empty(changes);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PendingAudioCommandCompletesAfterTheViewModelAndStatusServiceAreDisposed(bool mute, bool fails)
+    {
+        var source = new PlaylistSource(PlaylistSourceId.New(), "Test playlist", PlaylistSourceKind.File, "test.m3u");
+        var finishCommand = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var playback = new ControllablePlaybackService
+        {
+            BeforeSetVolume = _ => finishCommand.Task,
+            BeforeSetMuted = _ => finishCommand.Task,
+        };
+        using var status = new AccessibleStatusService();
+        using var model = new MainWindowViewModel(
+            new FixedPlaylistService(CreatePlaylist(source, "Synthetic channel")), new FixedPlaylistSourceStore(source),
+            playback, new EmptyEpgSourceManager(), new NoOpWindowService(), status, new FocusCoordinator());
+        var command = mute ? model.ToggleMuteCommand : model.VolumeDownCommand;
+        var execution = command.ExecuteAsync(null);
+        Assert.False(execution.IsCompleted);
+
+        model.Dispose();
+        status.Dispose();
+        if (fails)
+        {
+            finishCommand.SetException(new IOException("Synthetic audio command failure."));
+        }
+        else
+        {
+            finishCommand.SetResult();
+        }
+
+        await execution.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(model.IsMuted);
+    }
+
     [AvaloniaFact]
     public void UnknownNativeVolume_PreservesTheLastAccessibleVolume()
     {
@@ -1904,6 +1976,7 @@ public sealed class MainWindowPlaybackNavigationTests
 
         public List<int> SetVolumeCalls { get; } = [];
         public Func<int, Task>? BeforeSetVolume { get; init; }
+        public Func<bool, Task>? BeforeSetMuted { get; init; }
 
         public int StopCallCount { get; private set; }
 
@@ -1967,10 +2040,13 @@ public sealed class MainWindowPlaybackNavigationTests
             PublishVolume(volume);
         }
 
-        public Task SetMutedAsync(bool isMuted, CancellationToken cancellationToken = default)
+        public async Task SetMutedAsync(bool isMuted, CancellationToken cancellationToken = default)
         {
+            if (BeforeSetMuted is not null)
+            {
+                await BeforeSetMuted(isMuted);
+            }
             Publish(Current with { IsMuted = isMuted });
-            return Task.CompletedTask;
         }
 
         public Task<IReadOnlyList<MediaTrack>> GetTracksAsync(

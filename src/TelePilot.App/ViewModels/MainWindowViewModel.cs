@@ -2115,16 +2115,27 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task ToggleMuteAsync()
     {
+        if (disposed)
+        {
+            return;
+        }
+
         var target = !IsMuted;
         try
         {
             await playbackService.SetMutedAsync(target);
-            ApplyPlaybackAudio();
-            accessibleStatus.ReportStatus(target ? T("Dźwięk wyciszony.", "Sound muted.") : T("Dźwięk włączony.", "Sound on."));
+            if (!disposed)
+            {
+                ApplyPlaybackAudio();
+                accessibleStatus.ReportStatus(target ? T("Dźwięk wyciszony.", "Sound muted.") : T("Dźwięk włączony.", "Sound on."));
+            }
         }
         catch (Exception exception)
         {
-            await ReportFailureAsync(T("Nie udało się zmienić wyciszenia", "Could not mute or unmute"), exception.Message);
+            if (!disposed)
+            {
+                await ReportFailureAsync(T("Nie udało się zmienić wyciszenia", "Could not mute or unmute"), exception.Message);
+            }
         }
     }
 
@@ -2140,6 +2151,11 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task SetVolumeCoreAsync(int target)
     {
+        if (disposed)
+        {
+            return;
+        }
+
         if (target == Volume)
         {
             accessibleStatus.ReportStatus(VolumeText);
@@ -2152,21 +2168,21 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         try
         {
             await playbackService.SetVolumeAsync(target);
-            if (request == volumeRequestGeneration)
+            if (!disposed && request == volumeRequestGeneration)
             {
                 accessibleStatus.ReportStatus(T($"Głośność {target} procent.", $"Volume {target} percent."));
             }
         }
         catch (Exception exception)
         {
-            if (request == volumeRequestGeneration)
+            if (!disposed && request == volumeRequestGeneration)
             {
                 await ReportFailureAsync(T("Nie udało się zmienić głośności", "Could not change the volume"), exception.Message);
             }
         }
         finally
         {
-            if (request == volumeRequestGeneration)
+            if (!disposed && request == volumeRequestGeneration)
             {
                 volumeChangePending = false;
                 ApplyPlaybackAudio();
@@ -2176,6 +2192,11 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private void ApplyPlaybackAudio()
     {
+        if (disposed)
+        {
+            return;
+        }
+
         var current = playbackService.Current;
         // An older snapshot can reach the dispatcher after a slider or key
         // request. Keep showing the latest request until it has finished.
@@ -2517,6 +2538,11 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private void ApplyPlaybackSnapshot(PlaybackSnapshot snapshot, bool announceStatus, int? terminalActivation = null)
     {
+        if (disposed)
+        {
+            return;
+        }
+
         if (snapshot.IsTerminal)
         {
             var current = playbackService.Current;

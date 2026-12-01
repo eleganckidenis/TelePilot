@@ -8,6 +8,7 @@
 - Ponowne naciśnięcie Alt zamyka rozwinięte menu i przywraca fokus klawiatury.
 - Na Windows TelePilot poprawnie rozpoznaje adresy względne kanałów, logotypów i programu TV w playlistach HTTP i HTTPS.
 - Program TV czyści wybór audycji przy zmianie kanału, aby planowanie nagrań dotyczyło właściwego kanału.
+- W Windows TelePilot pomija spóźnione aktualizacje odtwarzacza po zamknięciu okna.
 
 ### English
 
@@ -15,6 +16,7 @@
 - Pressing Alt again closes the expanded menu and restores keyboard focus.
 - On Windows, TelePilot resolves relative channel, logo and TV guide addresses correctly in HTTP and HTTPS playlists.
 - The TV guide clears the selected programme when switching channels so recordings are scheduled for the right channel.
+- On Windows, pending playback updates are discarded when the window closes.
 
 ## 2.1.6
 
