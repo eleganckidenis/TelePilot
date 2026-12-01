@@ -134,8 +134,8 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         SeekBackwardCommand = new AsyncRelayCommand(() => SeekArchiveAsync(-30), CanSeekArchive, AsyncRelayCommandOptions.AllowConcurrentExecutions);
         SeekForwardCommand = new AsyncRelayCommand(() => SeekArchiveAsync(30), CanSeekArchive, AsyncRelayCommandOptions.AllowConcurrentExecutions);
         ToggleMuteCommand = new AsyncRelayCommand(ToggleMuteAsync);
-        VolumeUpCommand = new AsyncRelayCommand(() => ChangeVolumeAsync(5));
-        VolumeDownCommand = new AsyncRelayCommand(() => ChangeVolumeAsync(-5));
+        VolumeUpCommand = new AsyncRelayCommand(() => ChangeVolumeAsync(5), AsyncRelayCommandOptions.AllowConcurrentExecutions);
+        VolumeDownCommand = new AsyncRelayCommand(() => ChangeVolumeAsync(-5), AsyncRelayCommandOptions.AllowConcurrentExecutions);
         PreviousChannelCommand = new AsyncRelayCommand(() => PlayAdjacentChannelAsync(-1));
         NextChannelCommand = new AsyncRelayCommand(() => PlayAdjacentChannelAsync(1));
         OpenAudioTracksCommand = new AsyncRelayCommand(() => OpenTracksAsync(MediaTrackKind.Audio));
@@ -2119,6 +2119,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         try
         {
             await playbackService.SetMutedAsync(target);
+            ApplyPlaybackAudio();
             accessibleStatus.ReportStatus(target ? T("Dźwięk wyciszony.", "Sound muted.") : T("Dźwięk włączony.", "Sound on."));
         }
         catch (Exception exception)
@@ -2168,19 +2169,21 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             if (request == volumeRequestGeneration)
             {
                 volumeChangePending = false;
-                ApplyPlaybackVolume();
+                ApplyPlaybackAudio();
             }
         }
     }
 
-    private void ApplyPlaybackVolume()
+    private void ApplyPlaybackAudio()
     {
+        var current = playbackService.Current;
         // An older snapshot can reach the dispatcher after a slider or key
         // request. Keep showing the latest request until it has finished.
-        if (!volumeChangePending && playbackService.Current.Volume is >= 0 and <= 100 and var currentVolume)
+        if (!volumeChangePending && current.Volume is >= 0 and <= 100)
         {
-            Volume = currentVolume;
+            Volume = current.Volume;
         }
+        IsMuted = current.IsMuted;
     }
 
     private async Task OpenTracksAsync(MediaTrackKind kind)
@@ -2462,21 +2465,35 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private void OnPlaybackStateChanged(object? sender, PlaybackStateChangedEventArgs e)
     {
+        var snapshot = e.Snapshot;
+        bool audioOnly;
         bool announceStatus;
         int? terminalActivation = null;
         lock (playbackSnapshotGate)
         {
-            announceStatus = ShouldAnnouncePlaybackStatus(lastReceivedPlaybackSnapshot, e.Snapshot);
-            lastReceivedPlaybackSnapshot = e.Snapshot;
-            if (e.Snapshot.IsTerminal && lastReceivedTerminalSequence != e.Snapshot.TerminalSequence)
+            var prior = lastReceivedPlaybackSnapshot;
+            audioOnly = prior is not null && (prior.Volume != snapshot.Volume || prior.IsMuted != snapshot.IsMuted)
+                && SamePlaybackState(prior, snapshot);
+            announceStatus = ShouldAnnouncePlaybackStatus(prior, snapshot);
+            lastReceivedPlaybackSnapshot = snapshot;
+            if (snapshot.IsTerminal && lastReceivedTerminalSequence != snapshot.TerminalSequence)
             {
-                lastReceivedTerminalSequence = e.Snapshot.TerminalSequence;
+                lastReceivedTerminalSequence = snapshot.TerminalSequence;
                 terminalActivation = Volatile.Read(ref playerViewActivationGeneration);
             }
         }
 
-        Dispatcher.UIThread.Post(() => ApplyPlaybackSnapshot(e.Snapshot, announceStatus, terminalActivation));
+        if (audioOnly)
+        {
+            Dispatcher.UIThread.Post(ApplyPlaybackAudio);
+            return;
+        }
+
+        Dispatcher.UIThread.Post(() => ApplyPlaybackSnapshot(snapshot, announceStatus, terminalActivation));
     }
+
+    private static bool SamePlaybackState(PlaybackSnapshot first, PlaybackSnapshot second) =>
+        first == second || first with { Volume = second.Volume, IsMuted = second.IsMuted } == second;
 
     private void OnRecordingProgressChanged(object? sender, RecordingProgress progress)
     {
@@ -2508,8 +2525,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             {
                 // Volume/mute copies keep the terminal identity. Apply their
                 // current values without repeating navigation or announcements.
-                ApplyPlaybackVolume();
-                IsMuted = current.IsMuted;
+                ApplyPlaybackAudio();
                 return;
             }
             if (!IsCurrentPlayerActivation(terminalActivation.Value)) return;
@@ -2540,8 +2556,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             PlaybackState.Error => T("Błąd odtwarzania", "Playback error"),
             _ => snapshot.State.ToString(),
         };
-        ApplyPlaybackVolume();
-        IsMuted = snapshot.IsMuted;
+        ApplyPlaybackAudio();
 
         var currentPlaybackChannelId = snapshot.ChannelId?.ToString();
         if (playbackChannelItemId is not null
@@ -2581,7 +2596,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         }
 
         if (IsPlayerViewVisible
-            && snapshot == playbackService.Current
+            && SamePlaybackState(snapshot, playbackService.Current)
             && snapshot.State is PlaybackState.Connecting or PlaybackState.Playing)
         {
             // Utworzenie natywnego hosta obrazu VLC może nastąpić dopiero po

@@ -484,7 +484,10 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
             return false;
         }
 
-        if (Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute) &&
+        // A web playlist can use //host/path to inherit the scheme of its final download URL.
+        // Parsing that reference in isolation would interpret it as a Windows network share.
+        var webPath = trimmed[0] == '/' && baseUri is { IsAbsoluteUri: true, Scheme: "http" or "https" };
+        if (!webPath && Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute) &&
             !string.IsNullOrWhiteSpace(absolute.Scheme))
         {
             resolved = trimmed;

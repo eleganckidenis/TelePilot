@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Threading;
 using Microsoft.Extensions.Logging.Abstractions;
 using TelePilot.App.Accessibility;
@@ -143,6 +144,7 @@ internal static class Program
             var initialState = window.WindowState;
             focus.Request(FocusTarget.ChannelList, model.Channels[0].Id);
             await WaitAsync(() => list.IsKeyboardFocusWithin && model.SelectedChannel == model.Channels[0], "first channel focus", token);
+            await CheckMainMenuAsync(window, menu, handle, token);
             WindowsDesktop.Press(handle, WindowsDesktop.Enter);
             await WaitAsync(() => playback.Current.State == PlaybackState.Playing && playback.MediaPlayer.VoutCount > 0 &&
                 player.IsKeyboardFocusWithin, "first playback and player focus", token, () => $"Playback state={playback.Current.State}.");
@@ -225,6 +227,56 @@ internal static class Program
             await playback.StopAsync(token);
             window.Close();
         }
+    }
+
+    private static async Task CheckMainMenuAsync(MainWindow window, Menu menu, nint handle, CancellationToken token)
+    {
+        Console.WriteLine("Checking keyboard dismissal of the native main menu.");
+        var originalFocus = window.FocusManager?.GetFocusedElement() as ListBoxItem
+            ?? throw new InvalidOperationException("Missing channel focus before opening the menu.");
+        var file = (MenuItem)menu.Items[0]!;
+        var mnemonicHeader = (string)file.Header!;
+        var fileMnemonic = (byte)char.ToUpperInvariant(mnemonicHeader[mnemonicHeader.IndexOf('_') + 1]);
+
+        WindowsDesktop.PressMenuAlt(handle);
+        await WaitAsync(() => menu.IsOpen && file.IsFocused, "Alt opens the menu bar", token);
+        WindowsDesktop.Press(handle, WindowsDesktop.Down);
+        await WaitAsync(IsFilePopupFocused, "Down focuses an item in the native File submenu", token);
+
+        WindowsDesktop.PressMenuAlt(handle, chord: (byte)'X', repeat: true);
+        Require(IsFilePopupFocused(), "Alt with another key dismissed the native submenu.");
+        WindowsDesktop.PressMenuAlt(handle, right: true, control: true);
+        Require(IsFilePopupFocused(), "AltGr dismissed the native submenu.");
+        WindowsDesktop.PressMenuAlt(handle, repeat: true);
+        await CheckClosedAsync("Alt closes the expanded menu and restores channel focus");
+        await CheckAutomationFocusAsync(originalFocus, UIA.ControlType.ListItem, token);
+
+        WindowsDesktop.PressMenuAlt(handle, chord: fileMnemonic);
+        await WaitAsync(IsFilePopupFocused, "Alt and the File mnemonic expand the submenu", token);
+        WindowsDesktop.PressMenuAlt(handle, right: true);
+        await CheckClosedAsync("Right Alt closes the native submenu");
+
+        WindowsDesktop.Press(handle, WindowsDesktop.F10);
+        await WaitAsync(() => menu.IsOpen && file.IsFocused, "F10 opens the menu bar", token);
+        WindowsDesktop.Press(handle, WindowsDesktop.Down);
+        await WaitAsync(IsFilePopupFocused, "Down reopens the native submenu", token);
+        WindowsDesktop.Press(handle, WindowsDesktop.Escape);
+        await WaitAsync(() => menu.IsOpen && !file.IsSubMenuOpen && file.IsFocused, "Escape closes the submenu level", token);
+        WindowsDesktop.Press(handle, WindowsDesktop.Escape);
+        await CheckClosedAsync("Escape leaves the menu bar");
+
+        WindowsDesktop.Press(handle, WindowsDesktop.F10);
+        WindowsDesktop.Press(handle, WindowsDesktop.Down);
+        await WaitAsync(IsFilePopupFocused, "F10 then Down opens the native submenu", token);
+        WindowsDesktop.Press(handle, WindowsDesktop.F10);
+        await CheckClosedAsync("F10 closes the expanded menu and restores channel focus");
+
+        bool IsFilePopupFocused() => menu.IsOpen && file.IsSubMenuOpen
+            && window.FocusManager?.GetFocusedElement() is MenuItem focused
+            && TopLevel.GetTopLevel(focused) is PopupRoot;
+
+        Task CheckClosedAsync(string description) =>
+            WaitAsync(() => !menu.IsOpen && !file.IsSubMenuOpen && originalFocus.IsFocused, description, token);
     }
 
     private static async Task CheckPictureAsync(string stage, AccessibleVideoView video, nint handle, double aspectRatio,

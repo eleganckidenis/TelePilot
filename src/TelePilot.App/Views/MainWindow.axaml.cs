@@ -44,6 +44,8 @@ public sealed partial class MainWindow : Window
     private WindowsUpdateInstallation? pendingUpdate;
     private IInputElement? focusBeforeMainMenu;
     private bool isMainMenuFocusRestorePending;
+    private Key mainMenuPopupAltKey;
+    private bool mainMenuPopupAltCancelled;
     private bool restoreChannelFocusAfterReplacement;
     private string? channelFocusItemIdBeforeReplacement;
     private WindowState stateBeforeFullscreen = WindowState.Normal;
@@ -97,6 +99,8 @@ public sealed partial class MainWindow : Window
             handledEventsToo: true);
         MainMenu.Closed += OnMainMenuClosed;
         MainMenu.Opened += OnMainMenuOpened;
+        MainMenu.AddHandler(InputElement.KeyDownEvent, OnMainMenuKeyDown, RoutingStrategies.Tunnel, handledEventsToo: true);
+        MainMenu.AddHandler(InputElement.KeyUpEvent, OnMainMenuKeyUp, RoutingStrategies.Tunnel, handledEventsToo: true);
         FavoritesMenu.SubmenuOpened += OnFavoritesMenuOpened;
         SectionTabs.SelectionChanged += OnSectionSelectionChanged;
         Activated += OnActivated;
@@ -504,18 +508,56 @@ public sealed partial class MainWindow : Window
             && focused is not MenuItem
             && IsSafeInteractiveFocus(focused))
         {
+            mainMenuPopupAltKey = Key.None;
             focusBeforeMainMenu = focused;
         }
     }
 
     private void OnMainMenuClosed(object? sender, RoutedEventArgs e)
     {
+        mainMenuPopupAltKey = Key.None;
         // Avalonia pozostawia czasem fokus logiczny na elemencie paska menu,
         // szczególnie gdy tryb menu został wyłączony drugim naciśnięciem Alt.
         // Standardowe menu pulpitu wraca w tej sytuacji do kontrolki, z której
         // zostało otwarte. Robimy to po zakończeniu obsługi bieżącego klawisza.
         isMainMenuFocusRestorePending = true;
         Dispatcher.UIThread.Post(RestoreFocusAfterMainMenuClose, DispatcherPriority.Input);
+    }
+
+    private void OnMainMenuKeyDown(object? sender, KeyEventArgs e)
+    {
+        var hasOtherModifiers = (e.KeyModifiers & ~KeyModifiers.Alt) != KeyModifiers.None;
+        if (mainMenuPopupAltKey != Key.None)
+        {
+            mainMenuPopupAltCancelled |= e.Key != mainMenuPopupAltKey || hasOtherModifiers || e.Handled;
+            return;
+        }
+
+        // Avalonia's access-key handler ignores Alt-down when the focused item is
+        // outside the window's visual tree. A native submenu lives in a PopupRoot,
+        // but its key events still route through the owning menu.
+        if (MainMenu.IsOpen && e.Key is Key.LeftAlt or Key.RightAlt
+            && TopLevel.GetTopLevel(e.Source as Control) is PopupRoot)
+        {
+            mainMenuPopupAltKey = e.Key;
+            mainMenuPopupAltCancelled = hasOtherModifiers || e.Handled;
+        }
+    }
+
+    private void OnMainMenuKeyUp(object? sender, KeyEventArgs e)
+    {
+        if (mainMenuPopupAltKey == Key.None || e.Key != mainMenuPopupAltKey)
+        {
+            return;
+        }
+
+        mainMenuPopupAltKey = Key.None;
+        if (MainMenu.IsOpen && !mainMenuPopupAltCancelled && !e.Handled && e.KeyModifiers == KeyModifiers.None)
+        {
+            // Wait for release so Alt combined with another key stays a shortcut.
+            e.Handled = true;
+            MainMenu.Close();
+        }
     }
 
     private void OnMainMenuOpened(object? sender, RoutedEventArgs e)

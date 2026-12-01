@@ -21,6 +21,99 @@ public sealed class ProgramGuideViewModelTests
     }
 
     [Fact]
+    public async Task ChangingChannelPreventsSchedulingThePreviousProgrammeDuringAndAfterAFailedLoad()
+    {
+        ChannelListItemViewModel first = new("first", "First", "Test");
+        ChannelListItemViewModel second = new("second", "Second", "Test");
+        var programme = CreateProgramme("first-programme", "First programme", isNow: true);
+        TaskCompletionSource<IReadOnlyList<ProgramItemViewModel>> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        List<(string, ProgramItemViewModel?)> scheduled = [];
+        using ProgramGuideViewModel viewModel = new(
+            [first, second],
+            (id, _, _, _) => id == first.Id ? Task.FromResult<IReadOnlyList<ProgramItemViewModel>>([programme]) : pending.Task,
+            static (_, _) => Task.CompletedTask,
+            static _ => Task.CompletedTask,
+            scheduleRecording: (id, item) =>
+            {
+                scheduled.Add((id, item));
+                return Task.CompletedTask;
+            });
+        Assert.Same(programme, viewModel.SelectedProgram);
+        Assert.True(viewModel.ScheduleProgrammeCommand.CanExecute(null));
+
+        viewModel.SelectedChannel = second;
+        Assert.Empty(viewModel.Programs);
+        Assert.Null(viewModel.SelectedProgram);
+        Assert.False(viewModel.ScheduleProgrammeCommand.CanExecute(null));
+        await viewModel.ScheduleProgrammeCommand.ExecuteAsync(null);
+
+        TaskCompletionSource reported = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        viewModel.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(ProgramGuideViewModel.StatusMessage)) reported.TrySetResult();
+        };
+        pending.SetException(new IOException("Test guide unavailable"));
+        await reported.Task.WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+
+        Assert.Empty(viewModel.Programs);
+        Assert.Null(viewModel.SelectedProgram);
+        Assert.False(viewModel.ScheduleProgrammeCommand.CanExecute(null));
+        await viewModel.ScheduleProgrammeCommand.ExecuteAsync(null);
+        Assert.Empty(scheduled);
+        Assert.True(viewModel.ScheduleChannelCommand.CanExecute(null));
+
+        viewModel.SelectedChannel = first;
+        await viewModel.ScheduleProgrammeCommand.ExecuteAsync(null);
+        Assert.Equal((first.Id, programme), Assert.Single(scheduled));
+    }
+
+    [Fact]
+    public async Task CompletingCommandsAfterClearingTheChannelPreservesTheCurrentGuideStatus()
+    {
+        ChannelListItemViewModel channel = new("first", "First", "Test");
+        var programme = CreateProgramme("first-programme", "First programme", isNow: true);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ProgramGuideViewModel viewModel = new(
+            [channel],
+            (_, _, _, _) => Task.FromResult<IReadOnlyList<ProgramItemViewModel>>([programme]),
+            (_, _) => release.Task,
+            static _ => Task.CompletedTask,
+            scheduleRecording: (_, _) => release.Task);
+
+        var play = viewModel.PlayChannelCommand.ExecuteAsync(null);
+        var scheduleProgramme = viewModel.ScheduleProgrammeCommand.ExecuteAsync(null);
+        var scheduleChannel = viewModel.ScheduleChannelCommand.ExecuteAsync(null);
+        viewModel.SelectedChannel = null;
+        var currentStatus = viewModel.StatusMessage;
+
+        release.SetResult();
+        await Task.WhenAll(play, scheduleProgramme, scheduleChannel);
+
+        Assert.Equal(currentStatus, viewModel.StatusMessage);
+    }
+
+    [Fact]
+    public void ClearingTheChannelCancelsItsPendingGuideLoad()
+    {
+        ChannelListItemViewModel channel = new("first", "First", "Test");
+        CancellationToken loadToken = default;
+        TaskCompletionSource<IReadOnlyList<ProgramItemViewModel>> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ProgramGuideViewModel viewModel = new(
+            [channel],
+            (_, _, _, token) =>
+            {
+                loadToken = token;
+                return pending.Task.WaitAsync(token);
+            },
+            static (_, _) => Task.CompletedTask,
+            static _ => Task.CompletedTask);
+        viewModel.SelectedChannel = null;
+        Assert.True(loadToken.IsCancellationRequested);
+        Assert.Empty(viewModel.Programs);
+        Assert.False(viewModel.ScheduleProgrammeCommand.CanExecute(null));
+    }
+
+    [Fact]
     public async Task SelectedDate_DoesNotLoadUntilLoadCommandAndPassesDateOnlyOnce()
     {
         ChannelListItemViewModel channel = new("channel-1", "Kanał testowy", "Testowe");
@@ -40,6 +133,26 @@ public sealed class ProgramGuideViewModelTests
         Assert.Equal(1, loader.CallCount);
         Assert.Equal(channel.Id, loader.LastChannelId);
         Assert.Equal(new DateOnly(2026, 8, 2), loader.LastDate);
+    }
+
+    [Fact]
+    public async Task PendingGuideLoadReportsTheRequestedDateAfterAnUnsubmittedDateEdit()
+    {
+        ChannelListItemViewModel channel = new("first", "First", "Test");
+        var oldDate = LocalDate(2026, 7, 29);
+        TaskCompletionSource<IReadOnlyList<ProgramItemViewModel>> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ProgramGuideViewModel viewModel = new(
+            [channel],
+            (_, _, _, _) => pending.Task,
+            static (_, _) => Task.CompletedTask,
+            static _ => Task.CompletedTask,
+            initialDate: oldDate);
+        var load = viewModel.LoadCommand.ExecuteAsync(null);
+        viewModel.SelectedDate = null;
+        pending.SetResult([]);
+        await load;
+
+        Assert.Contains(oldDate.ToString("dddd, d MMMM yyyy", CultureInfo.CurrentCulture), viewModel.StatusMessage, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -14,7 +14,8 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
 {
     private readonly Lazy<NativePlayerResources> _nativeResources;
     private readonly ILogger<LibVlcPlaybackService> _logger;
-    private readonly IPlaybackAudioSettingsStore? _audioSettingsStore;
+    private readonly ChannelWriter<PlaybackAudioSettings>? _audioSettingsWriter;
+    private readonly Task _audioSettingsWorker = Task.CompletedTask;
     private readonly Channel<Func<Task>> _commandQueue;
     private readonly Task _commandWorker;
     private readonly Lock _stateLock = new();
@@ -54,7 +55,6 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
         IPlaybackAudioSettingsStore? audioSettingsStore = null)
     {
         _logger = logger;
-        _audioSettingsStore = audioSettingsStore;
         _nativeResources = new Lazy<NativePlayerResources>(() => CreateNativeResources(initializeNativeLibraries));
         _commandQueue = System.Threading.Channels.Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions
         {
@@ -64,6 +64,18 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
         });
         if (audioSettingsStore is not null)
         {
+            // Keep the latest volume/mute pair waiting to be written while
+            // an earlier atomic file write completes.
+            var audioSettings = System.Threading.Channels.Channel.CreateBounded<PlaybackAudioSettings>(
+                new BoundedChannelOptions(1)
+                {
+                    SingleReader = true,
+                    SingleWriter = true,
+                    FullMode = BoundedChannelFullMode.DropOldest,
+                    AllowSynchronousContinuations = false,
+                });
+            _audioSettingsWriter = audioSettings.Writer;
+            _audioSettingsWorker = Task.Run(() => PersistAudioSettingsAsync(audioSettingsStore, audioSettings.Reader));
             _commandQueue.Writer.TryWrite(() => LoadAudioSettingsAsync(audioSettingsStore));
         }
         _commandWorker = Task.Run(ProcessCommandsAsync);
@@ -225,7 +237,7 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
         ArgumentOutOfRangeException.ThrowIfGreaterThan(volume, 100);
 
         await EnqueueAsync(
-            async () =>
+            () =>
             {
                 var snapshot = Current with { Volume = volume };
                 if (_nativeResources.IsValueCreated)
@@ -234,8 +246,7 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
                     _mediaPlayer.Volume = NativeVolume(snapshot);
                 }
 
-                UpdateCurrent(snapshot);
-                await SaveAudioSettingsAsync().ConfigureAwait(false);
+                UpdateAudioSettings(snapshot);
             },
             cancellationToken).ConfigureAwait(false);
     }
@@ -244,7 +255,7 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         await EnqueueAsync(
-            async () =>
+            () =>
             {
                 var snapshot = Current with { IsMuted = isMuted };
                 if (_nativeResources.IsValueCreated)
@@ -253,8 +264,7 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
                     ApplyNativeAudioSettings(_mediaPlayer, snapshot);
                 }
 
-                UpdateCurrent(snapshot);
-                await SaveAudioSettingsAsync().ConfigureAwait(false);
+                UpdateAudioSettings(snapshot);
             },
             cancellationToken).ConfigureAwait(false);
     }
@@ -329,11 +339,19 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
         {
             _commandQueue.Writer.TryComplete();
             await _commandWorker.ConfigureAwait(false);
-            _retryCancellation.Dispose();
-            if (_nativeResources.IsValueCreated)
+            _audioSettingsWriter?.TryComplete();
+            try
             {
-                _mediaPlayer.Dispose();
-                _libVlc.Dispose();
+                _retryCancellation.Dispose();
+                if (_nativeResources.IsValueCreated)
+                {
+                    _mediaPlayer.Dispose();
+                    _libVlc.Dispose();
+                }
+            }
+            finally
+            {
+                await _audioSettingsWorker.ConfigureAwait(false);
             }
         }
     }
@@ -414,11 +432,40 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
         UpdateCurrent(Current with { Volume = Math.Clamp(settings.Volume, 0, 100), IsMuted = settings.IsMuted });
     }
 
-    private Task SaveAudioSettingsAsync()
+    private void UpdateAudioSettings(PlaybackSnapshot snapshot)
     {
-        var snapshot = Current;
-        return _audioSettingsStore?.SaveAsync(new PlaybackAudioSettings(snapshot.Volume, snapshot.IsMuted))
-            ?? Task.CompletedTask;
+        UpdateCurrent(snapshot);
+        _audioSettingsWriter?.TryWrite(new PlaybackAudioSettings(snapshot.Volume, snapshot.IsMuted));
+    }
+
+    private async Task PersistAudioSettingsAsync(
+        IPlaybackAudioSettingsStore store, ChannelReader<PlaybackAudioSettings> pending)
+    {
+        PlaybackAudioSettings? unsaved = null;
+        await foreach (var settings in pending.ReadAllAsync().ConfigureAwait(false))
+        {
+            unsaved = await TryPersistAudioSettingsAsync(store, settings).ConfigureAwait(false) ? null : settings;
+        }
+
+        if (unsaved is not null)
+        {
+            // A transient file error may have cleared before the player closed.
+            await TryPersistAudioSettingsAsync(store, unsaved).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<bool> TryPersistAudioSettingsAsync(IPlaybackAudioSettingsStore store, PlaybackAudioSettings settings)
+    {
+        try
+        {
+            await store.SaveAsync(settings).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            LogSaveAudioSettingsFailure(_logger, exception);
+            return false;
+        }
     }
 
     private static void ApplyNativeAudioSettings(MediaPlayer player, PlaybackSnapshot snapshot)
@@ -769,13 +816,6 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
             cancellationToken);
     }
 
-    private Task<object?> EnqueueAsync(Func<Task> operation, CancellationToken cancellationToken) =>
-        EnqueueOperationAsync<object?>(async () =>
-        {
-            await operation().ConfigureAwait(false);
-            return null;
-        }, cancellationToken);
-
     private Task<T> EnqueueAsync<T>(Func<T> operation, CancellationToken cancellationToken) =>
         EnqueueOperationAsync(() => ValueTask.FromResult(operation()), cancellationToken);
 
@@ -820,4 +860,10 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
         Level = Microsoft.Extensions.Logging.LogLevel.Warning,
         Message = "Ignored an unexpected error in the player command queue. The queue is still active.")]
     private static partial void LogCommandWorkerFailure(ILogger logger, Exception exception);
+
+    [LoggerMessage(
+        EventId = 3004,
+        Level = Microsoft.Extensions.Logging.LogLevel.Warning,
+        Message = "Could not save playback audio settings.")]
+    private static partial void LogSaveAudioSettingsFailure(ILogger logger, Exception exception);
 }

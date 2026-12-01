@@ -1722,6 +1722,56 @@ public sealed class MainWindowPlaybackNavigationTests
     }
 
     [AvaloniaFact]
+    public async Task RepeatedVolumeShortcutsReachThePlayerWhileAnEarlierRequestIsPending()
+    {
+        var source = new PlaylistSource(PlaylistSourceId.New(), "Test playlist", PlaylistSourceKind.File, "test.m3u");
+        var firstVolume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var playback = new ControllablePlaybackService
+        {
+            BeforeSetVolume = _ => firstVolume.Task,
+        };
+        playback.CompletePlay();
+        using var model = new MainWindowViewModel(
+            new FixedPlaylistService(CreatePlaylist(source, "Test channel")), new FixedPlaylistSourceStore(source),
+            playback, new EmptyEpgSourceManager(), new NoOpWindowService(), new RecordingAccessibleStatusService(),
+            new FocusCoordinator());
+        var window = new MainWindow { DataContext = model };
+        try
+        {
+            window.Show();
+            await model.InitializeAsync();
+            await model.PlaySelectedCommand.ExecuteAsync(null);
+            Dispatcher.UIThread.RunJobs();
+            var pause = window.FindControl<Button>("PauseResumeButton")!;
+            Assert.True(pause.Focus());
+            var startVolume = model.Volume;
+
+            window.KeyPress(Key.Home, RawInputModifiers.None, PhysicalKey.Home, null);
+            window.KeyPress(Key.Home, RawInputModifiers.None, PhysicalKey.Home, null);
+            window.KeyPress(Key.Up, RawInputModifiers.Control, PhysicalKey.ArrowUp, null);
+            window.KeyPress(Key.End, RawInputModifiers.None, PhysicalKey.End, null);
+            window.KeyPress(Key.Down, RawInputModifiers.Control, PhysicalKey.ArrowDown, null);
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal([startVolume + 5, startVolume + 10, startVolume + 15, startVolume + 10, startVolume + 5],
+                playback.SetVolumeCalls);
+            Assert.Equal(startVolume + 5, model.Volume);
+            Assert.Equal(startVolume, playback.Current.Volume);
+            var slider = window.FindControl<Slider>("VolumeSlider")!;
+            var accessibleSlider = Assert.IsAssignableFrom<IRangeValueProvider>(ControlAutomationPeer.CreatePeerForElement(slider));
+            Assert.Equal(startVolume + 5, accessibleSlider.Value);
+            Assert.True(pause.IsFocused);
+        }
+        finally
+        {
+            firstVolume.TrySetResult();
+            await Task.WhenAll(model.VolumeUpCommand.ExecutionTask ?? Task.CompletedTask,
+                model.VolumeDownCommand.ExecutionTask ?? Task.CompletedTask);
+            Dispatcher.UIThread.RunJobs();
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
     public async Task SliderCanReturnToPreviousVolumeWhilePlaybackWorkerIsBusy()
     {
         var source = new PlaylistSource(PlaylistSourceId.New(), "Test playlist", PlaylistSourceKind.File, "test.m3u");

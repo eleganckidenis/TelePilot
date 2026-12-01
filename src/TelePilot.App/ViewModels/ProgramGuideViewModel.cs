@@ -74,6 +74,8 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref selectedChannel, value))
             {
+                SelectedProgram = null;
+                Programs.Clear();
                 OnPropertyChanged(nameof(ChannelSelectorAccessibleName));
                 loadCommand.NotifyCanExecuteChanged();
                 playChannelCommand.NotifyCanExecuteChanged();
@@ -172,23 +174,30 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
 
     private async Task LoadAsync()
     {
-        if (disposed || SelectedChannel is null || SelectedDate is null)
+        if (disposed)
         {
             return;
         }
 
         activeLoad?.Cancel();
         activeLoad?.Dispose();
+        if (SelectedChannel is null || SelectedDate is null)
+        {
+            activeLoad = null;
+            StatusMessage = T("Wybierz kanał i datę.", "Choose a channel and date.");
+            return;
+        }
+
         activeLoad = new CancellationTokenSource();
         var token = activeLoad.Token;
-        var channelId = SelectedChannel.Id;
+        var channel = SelectedChannel;
         var date = DateOnly.FromDateTime(SelectedDate.Value);
         var query = string.IsNullOrWhiteSpace(SearchText) ? null : SearchText.Trim();
 
         try
         {
             StatusMessage = T("Wczytywanie programu…", "Loading TV guide…");
-            var result = await loadPrograms(channelId, date, query, token);
+            var result = await loadPrograms(channel.Id, date, query, token);
             token.ThrowIfCancellationRequested();
 
             Programs.Clear();
@@ -198,12 +207,12 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
             }
 
             SelectedProgram = Programs.FirstOrDefault(program => program.IsNow) ?? Programs.FirstOrDefault();
-            var context = T($"{SelectedDate.Value:dddd, d MMMM yyyy}, kanał {SelectedChannel.Name}", $"{SelectedDate.Value:dddd, d MMMM yyyy}, channel {SelectedChannel.Name}");
+            var context = T($"{date:dddd, d MMMM yyyy}, kanał {channel.Name}", $"{date:dddd, d MMMM yyyy}, channel {channel.Name}");
             StatusMessage = Programs.Count == 0
                 ? T($"{context}: brak audycji.", $"{context}: no programs.")
                 : T($"{context}: wczytano {Programs.Count} audycji.", $"{context}: loaded {Programs.Count} programs.");
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (Exception) when (token.IsCancellationRequested)
         {
         }
         catch (Exception)
@@ -243,19 +252,26 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
 
     private async Task PlaySelectedChannelAsync()
     {
-        if (SelectedChannel is null)
+        var channel = SelectedChannel;
+        if (channel is null)
         {
             return;
         }
 
+        string message;
         try
         {
-            await playChannel(SelectedChannel.Id, CancellationToken.None);
-            StatusMessage = T($"Rozpoczęto odtwarzanie kanału {SelectedChannel.Name}.", $"Started playing {SelectedChannel.Name}.");
+            await playChannel(channel.Id, CancellationToken.None);
+            message = T($"Rozpoczęto odtwarzanie kanału {channel.Name}.", $"Started playing {channel.Name}.");
         }
         catch (Exception)
         {
-            StatusMessage = T($"Nie udało się odtworzyć kanału {SelectedChannel.Name}. Wróć do listy i spróbuj ponownie.", $"Could not play channel {SelectedChannel.Name}. Return to the list and try again.");
+            message = T($"Nie udało się odtworzyć kanału {channel.Name}. Wróć do listy i spróbuj ponownie.", $"Could not play channel {channel.Name}. Return to the list and try again.");
+        }
+
+        if (SelectedChannel == channel)
+        {
+            StatusMessage = message;
         }
     }
 
@@ -283,24 +299,33 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
 
     private async Task ScheduleSelectedProgrammeAsync()
     {
-        if (scheduleRecording is null || SelectedChannel is null || SelectedProgram is null)
+        var channel = SelectedChannel;
+        var programme = SelectedProgram;
+        if (scheduleRecording is null || channel is null || programme is null)
         {
             return;
         }
 
-        await scheduleRecording(SelectedChannel.Id, SelectedProgram);
-        StatusMessage = T($"Otwarto planowanie nagrania audycji {SelectedProgram.Title}.", $"Opened recording schedule for {SelectedProgram.Title}.");
+        await scheduleRecording(channel.Id, programme);
+        if (SelectedChannel == channel && SelectedProgram == programme)
+        {
+            StatusMessage = T($"Otwarto planowanie nagrania audycji {programme.Title}.", $"Opened recording schedule for {programme.Title}.");
+        }
     }
 
     private async Task ScheduleSelectedChannelAsync()
     {
-        if (scheduleRecording is null || SelectedChannel is null)
+        var channel = SelectedChannel;
+        if (scheduleRecording is null || channel is null)
         {
             return;
         }
 
-        await scheduleRecording(SelectedChannel.Id, null);
-        StatusMessage = T($"Otwarto planowanie nagrania kanału {SelectedChannel.Name}.", $"Opened recording schedule for {SelectedChannel.Name}.");
+        await scheduleRecording(channel.Id, null);
+        if (SelectedChannel == channel)
+        {
+            StatusMessage = T($"Otwarto planowanie nagrania kanału {channel.Name}.", $"Opened recording schedule for {channel.Name}.");
+        }
     }
 
     private void NotifyDateCommandStates()

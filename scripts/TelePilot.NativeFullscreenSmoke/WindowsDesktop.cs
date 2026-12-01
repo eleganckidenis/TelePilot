@@ -12,19 +12,65 @@ internal static class WindowsDesktop
     public const byte Down = 0x28;
     public const byte L = 0x4c;
     public const byte S = 0x53;
+    public const byte F10 = 0x79;
     public const byte F11 = 0x7a;
 
     public static void EnablePerMonitorDpi() => _ = SetProcessDpiAwarenessContext(-4);
 
     public static bool IsForeground(nint window) => GetForegroundWindow() == window;
 
-    public static void Press(nint window, byte key, byte modifier = 0)
+    public static void PressMenuAlt(nint window, byte chord = 0, bool right = false, bool control = false, bool repeat = false)
     {
-        if (!IsForeground(window) || GetFocus() != window)
+        RequireWindowFocus(window);
+        const byte alt = 0x12;
+        var altSide = right ? (byte)0xa5 : (byte)0xa4;
+        var previousState = new byte[256];
+        if (!GetKeyboardState(previousState))
         {
-            throw new InvalidOperationException("Native keyboard focus left the synthetic playback window or moved to a child HWND.");
+            throw new InvalidOperationException("Could not read the synthetic window's keyboard state.");
         }
 
+        var state = (byte[])previousState.Clone();
+        state[alt] |= 0x80;
+        state[altSide] |= 0x80;
+        if (control)
+        {
+            state[Control] |= 0x80;
+            state[0xa2] |= 0x80; // VK_LCONTROL
+        }
+
+        try
+        {
+            SetKeyState(state);
+            const uint sysKeyDown = 0x104;
+            const uint sysKeyUp = 0x105;
+            const uint repeatFlag = 1u << 30;
+            const uint released = 0xc0000000;
+            const uint altContext = 1u << 29;
+            var data = GetKeyData(altSide);
+            _ = SendMessage(window, sysKeyDown, alt, unchecked((int)(data | altContext)));
+            if (chord != 0)
+            {
+                var chordData = GetKeyData(chord) | altContext;
+                _ = SendMessage(window, sysKeyDown, chord, unchecked((int)chordData));
+                _ = SendMessage(window, sysKeyUp, chord, unchecked((int)(chordData | released)));
+            }
+            if (repeat)
+            {
+                _ = SendMessage(window, sysKeyDown, alt, unchecked((int)(data | altContext | repeatFlag)));
+            }
+            SetKeyState(previousState);
+            _ = SendMessage(window, sysKeyUp, alt, unchecked((int)(data | altContext | released)));
+        }
+        finally
+        {
+            _ = SetKeyboardState(previousState);
+        }
+    }
+
+    public static void Press(nint window, byte key, byte modifier = 0)
+    {
+        RequireWindowFocus(window);
         byte[]? previousState = null;
         if (modifier != 0)
         {
@@ -39,10 +85,7 @@ internal static class WindowsDesktop
             var state = (byte[])previousState.Clone();
             state[modifier] |= 0x80;
             state[modifier == Shift ? 0xa0 : 0xa2] |= 0x80; // VK_LSHIFT or VK_LCONTROL
-            if (!SetKeyboardState(state))
-            {
-                throw new InvalidOperationException("Could not set the synthetic window's keyboard modifier.");
-            }
+            SetKeyState(state);
         }
 
         try
@@ -50,8 +93,7 @@ internal static class WindowsDesktop
             const uint keyDown = 0x100;
             const uint keyUp = 0x101;
             const uint released = 0xc0000000;
-            var scan = MapVirtualKey(key, 4);
-            var keyData = 1 | ((scan & 0xff) << 16) | ((scan & 0xff00) == 0xe000 ? 1u << 24 : 0);
+            var keyData = GetKeyData(key);
             _ = SendMessage(window, keyDown, key, unchecked((int)keyData));
             _ = SendMessage(window, keyUp, key, unchecked((int)(keyData | released)));
         }
@@ -62,6 +104,28 @@ internal static class WindowsDesktop
                 _ = SetKeyboardState(previousState);
             }
         }
+    }
+
+    private static void RequireWindowFocus(nint window)
+    {
+        if (!IsForeground(window) || GetFocus() != window)
+        {
+            throw new InvalidOperationException("Native keyboard focus left the synthetic playback window or moved to a child HWND.");
+        }
+    }
+
+    private static void SetKeyState(byte[] state)
+    {
+        if (!SetKeyboardState(state))
+        {
+            throw new InvalidOperationException("Could not set the synthetic window's keyboard modifier.");
+        }
+    }
+
+    private static uint GetKeyData(byte key)
+    {
+        var scan = MapVirtualKey(key, 4);
+        return 1 | ((scan & 0xff) << 16) | ((scan & 0xff00) == 0xe000 ? 1u << 24 : 0);
     }
 
     public static string? CheckGradient(nint window, PixelRect video, double contentAspect, bool fullscreen)

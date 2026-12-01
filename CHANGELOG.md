@@ -1,5 +1,21 @@
 # Changelog / Historia zmian
 
+## 2.1.7
+
+### Polski
+
+- Na Windows suwak i skróty głośności reagują płynniej, także podczas szybkich naciśnięć. TelePilot przywraca ostatnią głośność i wyciszenie po ponownym uruchomieniu.
+- Ponowne naciśnięcie Alt zamyka rozwinięte menu i przywraca fokus klawiatury.
+- Na Windows TelePilot poprawnie rozpoznaje adresy względne kanałów, logotypów i programu TV w playlistach HTTP i HTTPS.
+- Program TV czyści wybór audycji przy zmianie kanału, aby planowanie nagrań dotyczyło właściwego kanału.
+
+### English
+
+- On Windows, the volume slider and shortcuts respond more smoothly, including during rapid input. TelePilot restores the last volume and mute state after restarting.
+- Pressing Alt again closes the expanded menu and restores keyboard focus.
+- On Windows, TelePilot resolves relative channel, logo and TV guide addresses correctly in HTTP and HTTPS playlists.
+- The TV guide clears the selected programme when switching channels so recordings are scheduled for the right channel.
+
 ## 2.1.6
 
 ### Polski

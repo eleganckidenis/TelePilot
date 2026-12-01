@@ -345,6 +345,40 @@ public sealed class M3uPlaylistParserTests
         Assert.Equal("https://example.invalid/live?first=1&second=2", channel.StreamUrl);
     }
 
+    [Theory]
+    [InlineData("http")]
+    [InlineData("https")]
+    public void Parse_WebPlaylistResolvesNetworkAndRootRelativeReferences(string scheme)
+    {
+        const string text = """
+            #EXTM3U url-tvg="//guide.example.invalid/epg.xml"
+            #EXTINF:-1 tvg-logo="//images.example.invalid/logo.png",News
+            //media.example.invalid/live.ts?variant=1#main
+            #EXTINF:-1,Radio
+            /radio/live.ts
+            """;
+        var context = new PlaylistParseContext(SourceId, new Uri($"{scheme}://origin.example.invalid/lists/main.m3u"));
+
+        var result = _parser.Parse(text, context);
+
+        Assert.Equal($"{scheme}://guide.example.invalid/epg.xml", Assert.Single(result.Header.EpgUrls));
+        Assert.Equal($"{scheme}://images.example.invalid/logo.png", result.Channels[0].LogoUrl);
+        Assert.Equal($"{scheme}://media.example.invalid/live.ts?variant=1#main", result.Channels[0].StreamUrl);
+        Assert.Equal($"{scheme}://origin.example.invalid/radio/live.ts", result.Channels[1].StreamUrl);
+    }
+
+    [Theory]
+    [InlineData(@"\\media.example.invalid\share\live.ts")]
+    [InlineData("//media.example.invalid/share/live.ts")]
+    [InlineData(@"C:\media\live.ts")]
+    public void Parse_LocalPlaylistPreservesAbsoluteWindowsPaths(string location)
+    {
+        var context = new PlaylistParseContext(SourceId, new Uri("file:///C:/playlists/main.m3u"));
+        var result = _parser.Parse($"#EXTM3U\n#EXTINF:-1,News\n{location}", context);
+
+        Assert.Equal(location, Assert.Single(result.Channels).StreamUrl);
+    }
+
     [Fact]
     public void Parse_PreservesEscapedQuotesAndLiteralBackslashesInAttributes()
     {
