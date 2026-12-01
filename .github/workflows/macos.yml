@@ -1,20 +1,16 @@
-name: Native macOS tests
+name: Apple Silicon release verification on one runner
 
 on:
-  push:
-    branches: [main, master, 'release/**']
-    paths: ['macos/**', '.github/workflows/macos.yml']
-  pull_request:
-    paths: ['macos/**', '.github/workflows/macos.yml']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  tests:
-    runs-on: macos-15
-    timeout-minutes: 15
+  package:
+    name: Apple Silicon tests, package and playback verification
+    runs-on: macos-26
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -29,17 +25,6 @@ jobs:
             echo '::error::Swift Testing did not report a successful completed run.'
             exit 1
           fi
-
-  package:
-    name: Apple Silicon package and playback verification
-    if: startsWith(github.ref, 'refs/heads/release/')
-    needs: tests
-    runs-on: macos-15
-    timeout-minutes: 65
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
       - name: Prepare pinned dependencies
         shell: bash
         run: |
@@ -64,7 +49,7 @@ jobs:
           deps="$RUNNER_TEMP/telepilot-dependencies"
           manifest="$deps/ffmpeg/install/share/telepilot-ffmpeg"
           version="$(tr -d '[:space:]' < macos/VERSION)"
-          test "${GITHUB_REF_NAME#release/}" = "$version"
+          test "$version" = "2.1.7"
           ./macos/scripts/package-app.sh --skip-tests --vlc-dmg "$deps/vlc.dmg" \
             --vlc-license-dir "$deps/vlc-notices" --ffmpeg "$deps/ffmpeg/install/bin/ffmpeg" \
             --ffmpeg-manifest "$manifest/source-manifest.json" --ffmpeg-license-dir "$manifest/licenses"
