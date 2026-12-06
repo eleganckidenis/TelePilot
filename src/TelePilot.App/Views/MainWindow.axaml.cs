@@ -1434,7 +1434,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var requestedVolume = Math.Clamp((int)Math.Round(e.NewValue), 0, 100);
+        var requestedVolume = Math.Clamp((int)Math.Round(e.NewValue), 0, viewModel.VolumeLimit);
         if (requestedVolume == viewModel.Volume)
         {
             return;

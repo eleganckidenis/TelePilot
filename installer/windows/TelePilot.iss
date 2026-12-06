@@ -2,7 +2,7 @@
 #define AppExeName "TelePilot.exe"
 
 #ifndef AppVersion
-  #define AppVersion "2.1.7"
+  #define AppVersion "2.1.8"
 #endif
 
 #ifndef Runtime

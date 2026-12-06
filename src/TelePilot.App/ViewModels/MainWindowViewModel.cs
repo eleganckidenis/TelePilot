@@ -39,6 +39,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     private Dictionary<string, Channel> channelsById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Channel> playbackChannelsById = new(StringComparer.Ordinal);
     private readonly Dictionary<int, Channel> pendingPlaybackChannels = [];
+    private int dispatchedPlaybackActivation;
     private Dictionary<string, ChannelListItemViewModel> channelItemsById = new(StringComparer.Ordinal);
     private CancellationTokenSource? playlistLoadCancellation;
     private CancellationTokenSource? epgLoadCancellation;
@@ -57,6 +58,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     private string currentProgramName = T("Brak danych o bieżącej audycji", "No data for the current program");
     private string playbackStateText = T("Zatrzymano", "Stopped");
     private int volume = 100;
+    private int volumeLimit = PlaybackAudioSettings.StandardVolumeLimit;
     private int volumeRequestGeneration;
     private bool volumeChangePending;
     private bool isMuted;
@@ -128,7 +130,11 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         RefreshSourceCommand = new AsyncRelayCommand(RefreshSelectedSourceAsync, () => SelectedSource is not null && !IsLoading);
         RemoveSourceCommand = new AsyncRelayCommand(RemoveSelectedSourceAsync, () => SelectedSource is not null && !IsLoading);
         CancelLoadingCommand = new RelayCommand(CancelLoading, () => IsLoading);
-        PlaySelectedCommand = new AsyncRelayCommand(PlaySelectedAsync, () => SelectedChannel is not null && !IsLoading);
+        // A slow connection is not a reason to disable selection of another
+        // channel. PlayChannelAsync's activation generation makes the latest
+        // selection own the view and discards results from older commands.
+        PlaySelectedCommand = new AsyncRelayCommand(PlaySelectedAsync, () => SelectedChannel is not null && !IsLoading,
+            AsyncRelayCommandOptions.AllowConcurrentExecutions);
         StopCommand = new AsyncRelayCommand(StopAsync);
         PauseResumeCommand = new AsyncRelayCommand(PauseResumeAsync);
         SeekBackwardCommand = new AsyncRelayCommand(() => SeekArchiveAsync(-30), CanSeekArchive, AsyncRelayCommandOptions.AllowConcurrentExecutions);
@@ -136,8 +142,8 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         ToggleMuteCommand = new AsyncRelayCommand(ToggleMuteAsync);
         VolumeUpCommand = new AsyncRelayCommand(() => ChangeVolumeAsync(5), AsyncRelayCommandOptions.AllowConcurrentExecutions);
         VolumeDownCommand = new AsyncRelayCommand(() => ChangeVolumeAsync(-5), AsyncRelayCommandOptions.AllowConcurrentExecutions);
-        PreviousChannelCommand = new AsyncRelayCommand(() => PlayAdjacentChannelAsync(-1));
-        NextChannelCommand = new AsyncRelayCommand(() => PlayAdjacentChannelAsync(1));
+        PreviousChannelCommand = new AsyncRelayCommand(() => PlayAdjacentChannelAsync(-1), AsyncRelayCommandOptions.AllowConcurrentExecutions);
+        NextChannelCommand = new AsyncRelayCommand(() => PlayAdjacentChannelAsync(1), AsyncRelayCommandOptions.AllowConcurrentExecutions);
         OpenAudioTracksCommand = new AsyncRelayCommand(() => OpenTracksAsync(MediaTrackKind.Audio));
         OpenSubtitleTracksCommand = new AsyncRelayCommand(() => OpenTracksAsync(MediaTrackKind.Subtitle));
         ReturnToChannelListCommand = new RelayCommand(ReturnToChannelList);
@@ -165,7 +171,8 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
         playbackService.StateChanged += OnPlaybackStateChanged;
         var initialPlayback = playbackService.Current;
-        if (initialPlayback.Volume is >= 0 and <= 100)
+        volumeLimit = PlaybackAudioSettings.GetVolumeLimit(initialPlayback.IsVolumeBoostEnabled);
+        if (initialPlayback.Volume >= 0 && initialPlayback.Volume <= volumeLimit)
         {
             volume = initialPlayback.Volume;
         }
@@ -380,6 +387,12 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(VolumeText));
             }
         }
+    }
+
+    public int VolumeLimit
+    {
+        get => volumeLimit;
+        private set => SetProperty(ref volumeLimit, value);
     }
 
     public bool IsMuted
@@ -692,9 +705,21 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     {
         var previousEpgUrl = preferencesService.Current.ExternalEpgUrl;
         var previousArchiveSources = preferencesService.Current.ArchiveSources;
-        var result = await windowService.ShowSettingsAsync(
-            new SettingsWindowViewModel(preferencesService.Current, Sources.ToArray(), SelectedSource?.Source.Id.Value)
-            { FocusArchiveOnOpen = focusArchive }, preferences => preferencesService.SaveAsync(preferences));
+        var previousVolumeBoost = playbackService.Current.IsVolumeBoostEnabled;
+        var settings = new SettingsWindowViewModel(preferencesService.Current, Sources.ToArray(), SelectedSource?.Source.Id.Value)
+        {
+            FocusArchiveOnOpen = focusArchive,
+            IsVolumeBoostEnabled = previousVolumeBoost,
+        };
+        var result = await windowService.ShowSettingsAsync(settings, async preferences =>
+        {
+            await preferencesService.SaveAsync(preferences);
+            if (settings.IsVolumeBoostEnabled != previousVolumeBoost)
+            {
+                await playbackService.SetVolumeBoostEnabledAsync(settings.IsVolumeBoostEnabled);
+                ApplyPlaybackAudio();
+            }
+        });
         if (result is null)
         {
             return;
@@ -1650,7 +1675,9 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var currentId = playbackService.Current.ChannelId?.ToString()
+        var activation = Volatile.Read(ref playerViewActivationGeneration);
+        var currentId = pendingPlaybackChannels.GetValueOrDefault(activation)?.Id.ToString()
+            ?? playbackService.Current.ChannelId?.ToString()
             ?? playbackChannelItemId
             ?? SelectedChannel?.Id;
         var currentItem = currentId is null
@@ -1712,6 +1739,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             Archive.CancelPendingPlayback();
         }
         var activationGeneration = Interlocked.Increment(ref playerViewActivationGeneration);
+        pendingPlaybackChannels[activationGeneration] = channel;
         bool archiveAccepted = false;
         lastSelectedChannelId = channelItem.Id;
         accessibleStatus.ReportStatus(T($"Łączenie z kanałem {channel.Name}.", $"Connecting to {channel.Name}."));
@@ -1733,12 +1761,12 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             }
 
             playbackChannelsById[channel.Id.ToString()] = channel;
-            pendingPlaybackChannels[activationGeneration] = channel;
             archivePlaybackProgramme = archiveProgramme;
             archivePlaybackSource = archiveSource;
             archivePlaybackOffset = archiveOffset;
             OnPropertyChanged(nameof(IsArchivePlayback));
             OnPropertyChanged(nameof(PlaybackHeading));
+            Volatile.Write(ref dispatchedPlaybackActivation, activationGeneration);
             var result = await playbackService.PlayAsync(channel,
                 new PlaybackOptions(IsLive: archiveProgramme is null, Buffering: preferencesService.Current.Buffering,
                     ArchiveSource: archiveSource, ArchiveStart: archiveProgramme?.Start + archiveOffset, ArchiveEnd: archiveProgramme?.Stop), cancellationToken);
@@ -2141,12 +2169,12 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     public Task SetVolumeAsync(int requestedVolume)
     {
-        return SetVolumeCoreAsync(Math.Clamp(requestedVolume, 0, 100));
+        return SetVolumeCoreAsync(Math.Clamp(requestedVolume, 0, VolumeLimit));
     }
 
     private Task ChangeVolumeAsync(int difference)
     {
-        return SetVolumeCoreAsync(Math.Clamp(Volume + difference, 0, 100));
+        return SetVolumeAsync(Volume + difference);
     }
 
     private async Task SetVolumeCoreAsync(int target)
@@ -2198,9 +2226,16 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         }
 
         var current = playbackService.Current;
+        var maximum = PlaybackAudioSettings.GetVolumeLimit(current.IsVolumeBoostEnabled);
+        if (Volume > maximum)
+        {
+            // Lower the value before the bound slider maximum, so its coercion is not a new input.
+            Volume = maximum;
+        }
+        VolumeLimit = maximum;
         // An older snapshot can reach the dispatcher after a slider or key
         // request. Keep showing the latest request until it has finished.
-        if (!volumeChangePending && current.Volume is >= 0 and <= 100)
+        if (!volumeChangePending && current.Volume >= 0 && current.Volume <= maximum)
         {
             Volume = current.Volume;
         }
@@ -2397,6 +2432,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         }
 
         var activationGeneration = Interlocked.Increment(ref playerViewActivationGeneration);
+        pendingPlaybackChannels[activationGeneration] = channel;
         lastSelectedChannelId = channelId;
         SelectedChannel = Channels.FirstOrDefault(item => item.Id == channelId) ?? SelectedChannel;
         var wasPlayerViewVisible = IsPlayerViewVisible;
@@ -2417,12 +2453,12 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             }
 
             playbackChannelsById[channel.Id.ToString()] = channel;
-            pendingPlaybackChannels[activationGeneration] = channel;
             archivePlaybackProgramme = null;
             archivePlaybackSource = null;
             archivePlaybackOffset = default;
             OnPropertyChanged(nameof(IsArchivePlayback));
             OnPropertyChanged(nameof(PlaybackHeading));
+            Volatile.Write(ref dispatchedPlaybackActivation, activationGeneration);
             var result = await playbackService.PlayAsync(channel, new PlaybackOptions(Buffering: preferencesService.Current.Buffering), cancellationToken);
             if (!IsCurrentPlayerActivation(activationGeneration))
             {
@@ -2493,14 +2529,17 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         lock (playbackSnapshotGate)
         {
             var prior = lastReceivedPlaybackSnapshot;
-            audioOnly = prior is not null && (prior.Volume != snapshot.Volume || prior.IsMuted != snapshot.IsMuted)
+            audioOnly = prior is not null && (prior.Volume != snapshot.Volume || prior.IsMuted != snapshot.IsMuted
+                || prior.IsVolumeBoostEnabled != snapshot.IsVolumeBoostEnabled)
                 && SamePlaybackState(prior, snapshot);
             announceStatus = ShouldAnnouncePlaybackStatus(prior, snapshot);
             lastReceivedPlaybackSnapshot = snapshot;
             if (snapshot.IsTerminal && lastReceivedTerminalSequence != snapshot.TerminalSequence)
             {
                 lastReceivedTerminalSequence = snapshot.TerminalSequence;
-                terminalActivation = Volatile.Read(ref playerViewActivationGeneration);
+                // While a newer activation is still preparing the player,
+                // this event belongs to the previously dispatched stream.
+                terminalActivation = Volatile.Read(ref dispatchedPlaybackActivation);
             }
         }
 
@@ -2514,7 +2553,12 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     }
 
     private static bool SamePlaybackState(PlaybackSnapshot first, PlaybackSnapshot second) =>
-        first == second || first with { Volume = second.Volume, IsMuted = second.IsMuted } == second;
+        first == second || first with
+        {
+            Volume = second.Volume,
+            IsMuted = second.IsMuted,
+            IsVolumeBoostEnabled = second.IsVolumeBoostEnabled,
+        } == second;
 
     private void OnRecordingProgressChanged(object? sender, RecordingProgress progress)
     {

@@ -24,6 +24,8 @@ On Windows, TelePilot closes after downloading the update. Windows may ask for a
 
 Older versions, including 2.0.2, show a notification only after downloading the complete installer. If no notification appears, you can install the latest version from the [download page](https://github.com/eleganckidenis/TelePilot/releases/latest).
 
+On Windows, you can optionally extend the volume limit to 150% in playback settings. Enabling this does not increase the current volume; turn it up gradually, especially with headphones.
+
 Network buffering adjusts automatically to playback conditions. When a stream ends or six reconnection retries fail, TelePilot returns to the channel list.
 
 TelePilot does not provide channels, playlists or IPTV subscriptions.

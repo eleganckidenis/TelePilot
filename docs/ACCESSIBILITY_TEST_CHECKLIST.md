@@ -70,6 +70,9 @@ Każdy punkt ma wynik: **zaliczony**, **niezaliczony**, **nie dotyczy**. Dla wyn
 
 ## Odtwarzanie
 
+- [ ] W ustawieniach odtwarzania przejdź Tabem do opcji zwiększającej limit głośności i przełącz ją spacją. NVDA ma odczytać nazwę i stan opcji. Przed włączeniem maksimum to 100%, po włączeniu 150%, bez skoku bieżącej głośności; po wyłączeniu aktualna wartość nie przekracza 100%. Sprawdź suwak, skróty, wyciszenie i zmianę kanału.
+- [ ] Gdy syntetyczny kanał przestanie dostarczać dane, wybierz następny kanał bez restartowania programu. Sprawdź, czy odtwarzacz i fokus pozostają przy nowej transmisji mimo późniejszych zdarzeń ze starej.
+
 - [ ] Status „łączenie”, „odtwarzanie”, „utracono połączenie” i „zatrzymano” jest ogłaszany raz.
 - [ ] Po Enterze na kanale fokus zawsze trafia na nazwaną kontrolkę odtwarzacza, również po wielokrotnym szybkim przełączaniu między listą i odtwarzaczem.
 - [ ] Po dwukliku myszą na kanale NVDA odczytuje pierwszą kontrolkę odtwarzacza; natywne okno obrazu nie przejmuje fokusu ani nie wycisza kolejnych komunikatów UIA.

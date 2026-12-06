@@ -8,6 +8,47 @@ namespace TelePilot.Tests.Playback;
 public sealed class PlaybackVolumeIntegrationTests
 {
     [Fact]
+    public async Task RealLibVlcRestoresBoostOnChannelSwitchAndCapsImmediatelyWhenDisabled()
+    {
+        var mediaPath = Environment.GetEnvironmentVariable("TELEPILOT_TEST_SEEK_MEDIA");
+        if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("TELEPILOT_TEST_NATIVE_VOLUME") != "1"
+            || string.IsNullOrWhiteSpace(mediaPath) || !File.Exists(mediaPath))
+        {
+            Assert.Skip("Requires Windows, an active audio output, and a quiet, long synthetic WAV in TELEPILOT_TEST_SEEK_MEDIA.");
+            return;
+        }
+
+        var mediaUri = new Uri(Path.GetFullPath(mediaPath));
+        Assert.True(mediaUri.IsFile);
+        Assert.Equal(".wav", Path.GetExtension(mediaUri.LocalPath), ignoreCase: true);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        var token = timeout.Token;
+        await using var player = new LibVlcPlaybackService(NullLogger<LibVlcPlaybackService>.Instance);
+        var source = PlaylistSourceId.New();
+        var first = new Channel(ChannelId.New(), source, "Synthetic 1", mediaUri.AbsoluteUri);
+        var second = new Channel(ChannelId.New(), source, "Synthetic 2", mediaUri.AbsoluteUri);
+        var options = new PlaybackOptions(MaximumReconnectAttempts: 0);
+
+        await player.SetVolumeAsync(80, token);
+        Assert.True((await player.PlayAsync(first, options, token)).IsSuccess);
+        await WaitForNativeAudioAsync(player, 93, muted: false, token);
+        await player.SetVolumeBoostEnabledAsync(true, token);
+        Assert.Equal(80, player.Current.Volume);
+        await WaitForNativeAudioAsync(player, 93, muted: false, token);
+        await player.SetVolumeAsync(150, token);
+        await WaitForNativeAudioAsync(player, 114, muted: false, token);
+
+        Assert.True((await player.PlayAsync(second, options, token)).IsSuccess);
+        await WaitForNativeAudioAsync(player, 114, muted: false, token);
+        Assert.Equal(second.Id, player.Current.ChannelId);
+        Assert.True(player.Current.IsVolumeBoostEnabled);
+        await player.SetVolumeBoostEnabledAsync(false, token);
+        await WaitForNativeAudioAsync(player, 100, muted: false, token);
+        Assert.Equal(100, player.Current.Volume);
+    }
+
+    [Fact]
     public async Task RealLibVlcAdjustsVolumeAndRestoresMutedPlaybackDuringABlockedSave()
     {
         var mediaPath = Environment.GetEnvironmentVariable("TELEPILOT_TEST_SEEK_MEDIA");

@@ -472,7 +472,7 @@
                 x:Name="VolumeSlider"
                 Grid.Column="1"
                 Minimum="0"
-                Maximum="100"
+                Maximum="{Binding VolumeLimit}"
                 SmallChange="5"
                 LargeChange="10"
                 TickFrequency="5"

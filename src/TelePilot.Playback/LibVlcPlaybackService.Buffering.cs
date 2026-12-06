@@ -35,7 +35,9 @@ public sealed partial class LibVlcPlaybackService
 
     private void PollPlaybackHealth()
     {
-        if (_channel is null || _recovery is null || !_nativeResources.IsValueCreated || Current.State == PlaybackState.Stopping) return;
+        if (_channel is null || _recovery is null || !_nativeResources.IsValueCreated
+            || Current.State == PlaybackState.Stopping
+            || _activeRequestGeneration != Volatile.Read(ref _requestGeneration)) return;
         RestoreNativeAudioSettings();
         using var media = _mediaPlayer.Media;
         PlaybackProgress? progress = null;
@@ -56,7 +58,8 @@ public sealed partial class LibVlcPlaybackService
 
     private void EvaluateRecovery(RecoverySample sample)
     {
-        if (_recovery is null || _channel is null) return;
+        var requestGeneration = _activeRequestGeneration;
+        if (_recovery is null || _channel is null || requestGeneration != Volatile.Read(ref _requestGeneration)) return;
         var action = _recovery.Evaluate(sample, MonotonicNow, _restoringPause || Current.State == PlaybackState.Paused);
         switch (action.Kind)
         {
@@ -74,7 +77,7 @@ public sealed partial class LibVlcPlaybackService
                 _tracksToRestore.UnionWith(_rememberedTracks.Keys);
                 UpdateCurrent(Current with { State = PlaybackState.Connecting, CanPause = false, Error = null,
                     StatusMessage = action.QuickStart ? T("Odświeżanie transmisji.", "Reconnecting to the stream.") : T($"Ponowne łączenie, próba {_recovery.Attempts} z {_options.MaximumReconnectAttempts}.", $"Reconnecting, attempt {_recovery.Attempts} of {_options.MaximumReconnectAttempts}.") });
-                _ = RecoverAsync(action, _retryGeneration, Volatile.Read(ref _requestGeneration), _retryCancellation.Token);
+                _ = RecoverAsync(action, _retryGeneration, requestGeneration, _retryCancellation.Token);
                 break;
         }
     }
@@ -90,6 +93,7 @@ public sealed partial class LibVlcPlaybackService
         _tracksToRestore.Clear();
         _rememberedTracks.Clear();
         _nativeAttemptSignals.BeginAttempt(Interlocked.Increment(ref _playbackSessionGeneration));
+        UnbindNativeAttemptEvents();
         var snapshot = Current;
         _mediaPlayer.Stop();
         _mediaPlayer.Media = null;
@@ -98,6 +102,7 @@ public sealed partial class LibVlcPlaybackService
             State = error is null ? PlaybackState.Idle : PlaybackState.Error,
             Volume = snapshot.Volume,
             IsMuted = snapshot.IsMuted,
+            IsVolumeBoostEnabled = snapshot.IsVolumeBoostEnabled,
             Error = error,
             IsTerminal = true,
             TerminalSequence = Volatile.Read(ref _playbackSessionGeneration),

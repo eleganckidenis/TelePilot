@@ -135,10 +135,16 @@ public sealed class ScheduledRecordingStore : IScheduledRecordingStore, IDisposa
                 // Keep the lock through the entire read/modify/write transaction.
                 return new FileStream(lockFilePath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
-            catch (IOException exception) when ((exception.HResult & 0xffff) is 32 or 33)
+            catch (IOException exception) when (IsFileLockContention(exception))
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken).ConfigureAwait(false);
             }
         }
     }
+
+    private static bool IsFileLockContention(IOException exception) =>
+        OperatingSystem.IsWindows() ? (exception.HResult & 0xffff) is 32 or 33
+        // FileShare.None uses flock on Unix: EWOULDBLOCK is exposed as raw errno.
+        : OperatingSystem.IsLinux() ? exception.HResult == 11
+        : OperatingSystem.IsMacOS() && exception.HResult == 35;
 }

@@ -1,5 +1,17 @@
 # Changelog / Historia zmian
 
+## 2.1.8 — Windows, wersja robocza / development build
+
+### Polski
+
+- W ustawieniach odtwarzania można włączyć dodatkowe wzmocnienie do 150%. Włączenie opcji nie podnosi bieżącej głośności. Domyślny limit nadal wynosi 100%.
+- Zmiana kanału nie czeka na zakończenie poprzedniego polecenia w interfejsie. Spóźnione zdarzenia i ponowne połączenia starej transmisji nie powinny przejmować sterowania po wybraniu nowego kanału.
+
+### English
+
+- Playback settings now offer optional volume boost up to 150%. Enabling it does not raise the current volume. The default limit remains 100%.
+- Channel switching no longer waits for the previous command to finish in the interface. Late events and reconnects from an old stream cannot take over a newer channel selection.
+
 ## 2.1.7
 
 ### Polski

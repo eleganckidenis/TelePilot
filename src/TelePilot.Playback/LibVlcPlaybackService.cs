@@ -34,6 +34,9 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
     private Timer? _healthTimer;
     private int _healthQueued;
     private long _requestGeneration;
+    // Accessed only by the native command worker. Do not assign a retry to
+    // the latest requested channel until that channel owns the native input.
+    private long _activeRequestGeneration;
     private bool _restoringPause;
     private double _resumePosition;
     private Uri? _recoverySourceUri;
@@ -160,51 +163,73 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
             return PlaybackCommandResult.Rejected(T("Kanał ma nieprawidłowy adres strumienia.", "The channel has an invalid stream address."));
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         var requestGeneration = Interlocked.Increment(ref _requestGeneration);
-        var resolved = await HlsVariantResolver.ResolveAsync(streamUri,
-            options.Buffering?.Normalize().VariantMaxMbps ?? 0, cancellationToken).ConfigureAwait(false);
-        return await EnqueueAsync(
-            () =>
-            {
-                if (requestGeneration != Volatile.Read(ref _requestGeneration))
-                    return PlaybackCommandResult.Rejected(T("Żądanie odtwarzania jest już nieaktualne.", "The playback request is no longer current."));
-                ResetRetryCancellation();
-                _channel = channel; _options = options; _recoverySourceUri = streamUri;
-                _restoringPause = false; _resumePosition = _archiveResumeOffset = 0;
-                _rememberedTracks.Clear(); _tracksToRestore.Clear();
-                _recovery = new PlaybackRecoveryPolicy(options, streamUri,
-                    channel.Attributes.TryGetValue("_dispatcharr", out var marker) && marker == "1", MonotonicNow);
-                _healthTimer ??= new Timer(_ => QueueHealthCheck(), null, 500, 500);
-                return PlayInternal(channel, resolved, options, quickStart: options.IsLive);
-            }, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var resolved = await HlsVariantResolver.ResolveAsync(streamUri,
+                options.Buffering?.Normalize().VariantMaxMbps ?? 0, cancellationToken).ConfigureAwait(false);
+            return await EnqueueAsync(
+                () =>
+                {
+                    if (requestGeneration != Volatile.Read(ref _requestGeneration))
+                        return PlaybackCommandResult.Rejected(T("Żądanie odtwarzania jest już nieaktualne.", "The playback request is no longer current."));
+                    ResetRetryCancellation();
+                    _activeRequestGeneration = requestGeneration;
+                    _channel = channel; _options = options; _recoverySourceUri = streamUri;
+                    _restoringPause = false; _resumePosition = _archiveResumeOffset = 0;
+                    _rememberedTracks.Clear(); _tracksToRestore.Clear();
+                    _recovery = new PlaybackRecoveryPolicy(options, streamUri,
+                        channel.Attributes.TryGetValue("_dispatcharr", out var marker) && marker == "1", MonotonicNow);
+                    _healthTimer ??= new Timer(_ => QueueHealthCheck(), null, 500, 500);
+                    return PlayInternal(channel, resolved, options, quickStart: options.IsLive);
+                }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            ResumeRecoveryAfterCanceledRequest(requestGeneration);
+            throw;
+        }
     }
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        Interlocked.Increment(ref _requestGeneration);
-        await EnqueueAsync(
-            () =>
-            {
-                ResetRetryCancellation();
-                _recovery = null;
-                _nativeAttemptSignals.BeginAttempt(Interlocked.Increment(ref _playbackSessionGeneration));
-                UpdateCurrent(Current with
+        cancellationToken.ThrowIfCancellationRequested();
+        var requestGeneration = Interlocked.Increment(ref _requestGeneration);
+        try
+        {
+            await EnqueueAsync(
+                () =>
                 {
-                    State = PlaybackState.Stopping,
-                    StatusMessage = T("Zatrzymywanie odtwarzania.", "Stopping playback."),
-                });
-                _mediaPlayer.Stop();
-                _channel = null;
-                var audio = Current;
-                UpdateCurrent(PlaybackSnapshot.Initial with
-                {
-                    Volume = audio.Volume,
-                    IsMuted = audio.IsMuted,
-                    StatusMessage = T("Odtwarzanie zatrzymane.", "Playback stopped."),
-                });
-            },
-            cancellationToken).ConfigureAwait(false);
+                    ResetRetryCancellation();
+                    _recovery = null;
+                    _nativeAttemptSignals.BeginAttempt(Interlocked.Increment(ref _playbackSessionGeneration));
+                    UnbindNativeAttemptEvents();
+                    UpdateCurrent(Current with
+                    {
+                        State = PlaybackState.Stopping,
+                        StatusMessage = T("Zatrzymywanie odtwarzania.", "Stopping playback."),
+                    });
+                    _mediaPlayer.Stop();
+                    _mediaPlayer.Media = null;
+                    _channel = null;
+                    var audio = Current;
+                    UpdateCurrent(PlaybackSnapshot.Initial with
+                    {
+                        Volume = audio.Volume,
+                        IsMuted = audio.IsMuted,
+                        IsVolumeBoostEnabled = audio.IsVolumeBoostEnabled,
+                        StatusMessage = T("Odtwarzanie zatrzymane.", "Playback stopped."),
+                    });
+                },
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            ResumeRecoveryAfterCanceledRequest(requestGeneration);
+            throw;
+        }
     }
 
     public Task<PlaybackCommandResult> TogglePauseAsync(CancellationToken cancellationToken = default)
@@ -234,21 +259,58 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentOutOfRangeException.ThrowIfLessThan(volume, 0);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(volume, 100);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(volume, PlaybackAudioSettings.BoostedVolumeLimit);
 
         await EnqueueAsync(
             () =>
             {
-                var snapshot = Current with { Volume = volume };
-                if (_nativeResources.IsValueCreated)
-                {
-                    _restoringNativeAudio = true;
-                    _mediaPlayer.Volume = NativeVolume(snapshot);
-                }
-
-                UpdateAudioSettings(snapshot);
+                var snapshot = Current;
+                var maximum = PlaybackAudioSettings.GetVolumeLimit(snapshot.IsVolumeBoostEnabled);
+                ApplyRequestedVolume(snapshot with { Volume = Math.Min(volume, maximum) });
             },
             cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task SetVolumeBoostEnabledAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await EnqueueAsync(
+            () =>
+            {
+                var snapshot = Current;
+                if (enabled == snapshot.IsVolumeBoostEnabled)
+                {
+                    return;
+                }
+
+                var updated = snapshot with
+                {
+                    IsVolumeBoostEnabled = enabled,
+                    Volume = Math.Min(snapshot.Volume, PlaybackAudioSettings.GetVolumeLimit(enabled)),
+                };
+                if (updated.Volume == snapshot.Volume)
+                {
+                    // This option only raises the ceiling. Turning it on must not increase the sound level.
+                    UpdateAudioSettings(updated);
+                }
+                else
+                {
+                    // Apply the cap on the audio owner queue before any later volume request can run.
+                    ApplyRequestedVolume(updated);
+                }
+            },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private void ApplyRequestedVolume(PlaybackSnapshot snapshot)
+    {
+        if (_nativeResources.IsValueCreated)
+        {
+            _restoringNativeAudio = true;
+            _mediaPlayer.Volume = NativeVolume(snapshot);
+        }
+
+        UpdateAudioSettings(snapshot);
     }
 
     public async Task SetMutedAsync(bool isMuted, CancellationToken cancellationToken = default)
@@ -393,6 +455,7 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
     {
         // Stop drains the previous native input before new callback identities
         // or latches can be associated with its replacement.
+        UnbindNativeAttemptEvents();
         _mediaPlayer.Stop();
         var attemptGeneration = Interlocked.Increment(ref _playbackSessionGeneration);
         _nativeAttemptSignals.BeginAttempt(attemptGeneration);
@@ -406,7 +469,10 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
             audio.Volume,
             audio.IsMuted,
             false,
-            T($"Łączenie z kanałem {channel.Name}.", $"Connecting to {channel.Name}.")));
+            T($"Łączenie z kanałem {channel.Name}.", $"Connecting to {channel.Name}."))
+        {
+            IsVolumeBoostEnabled = audio.IsVolumeBoostEnabled,
+        });
 
         var appliedCache = _recovery?.Target ?? 2;
         _recovery?.BeginAttempt(MonotonicNow, appliedCache);
@@ -429,13 +495,19 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
     private async Task LoadAudioSettingsAsync(IPlaybackAudioSettingsStore store)
     {
         var settings = await store.LoadAsync().ConfigureAwait(false);
-        UpdateCurrent(Current with { Volume = Math.Clamp(settings.Volume, 0, 100), IsMuted = settings.IsMuted });
+        UpdateCurrent(Current with
+        {
+            Volume = Math.Clamp(settings.Volume, 0, PlaybackAudioSettings.GetVolumeLimit(settings.IsVolumeBoostEnabled)),
+            IsMuted = settings.IsMuted,
+            IsVolumeBoostEnabled = settings.IsVolumeBoostEnabled,
+        });
     }
 
     private void UpdateAudioSettings(PlaybackSnapshot snapshot)
     {
         UpdateCurrent(snapshot);
-        _audioSettingsWriter?.TryWrite(new PlaybackAudioSettings(snapshot.Volume, snapshot.IsMuted));
+        _audioSettingsWriter?.TryWrite(
+            new PlaybackAudioSettings(snapshot.Volume, snapshot.IsMuted, snapshot.IsVolumeBoostEnabled));
     }
 
     private async Task PersistAudioSettingsAsync(
@@ -587,7 +659,6 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
 
     private void BindNativeAttemptEvents(long generation)
     {
-        UnbindNativeAttemptEvents();
         _attemptErrorHandler = (_, _) =>
         {
             if (_disposed || !_nativeAttemptSignals.RecordError(generation)) return;
@@ -607,6 +678,24 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
         if (_attemptErrorHandler is not null) _mediaPlayer.EncounteredError -= _attemptErrorHandler;
         if (_attemptEndHandler is not null) _mediaPlayer.EndReached -= _attemptEndHandler;
         _attemptErrorHandler = _attemptEndHandler = null;
+    }
+
+    private void ResumeRecoveryAfterCanceledRequest(long requestGeneration)
+    {
+        _commandQueue.Writer.TryWrite(() =>
+        {
+            if (!_disposed && requestGeneration == Volatile.Read(ref _requestGeneration)
+                && requestGeneration != _activeRequestGeneration && _recovery is { GaveUp: false } recovery)
+            {
+                // A canceled switch did not replace the input. Resume polling
+                // it, without reviving any already canceled retry callback.
+                ResetRetryCancellation();
+                _activeRequestGeneration = requestGeneration;
+                if (recovery.Pending)
+                    recovery.BeginAttempt(MonotonicNow, recovery.Applied);
+            }
+            return Task.CompletedTask;
+        });
     }
 
     private void ApplyEndReached()

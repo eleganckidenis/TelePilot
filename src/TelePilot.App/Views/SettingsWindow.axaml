@@ -41,6 +41,15 @@
               automation:AutomationProperties.AutomationId="settings-channel-sort" />
         </StackPanel>
 
+        <TextBlock Classes="section-heading" Text="{x:Static loc:ViewText.PlaybackAudio}" automation:AutomationProperties.HeadingLevel="2" />
+        <CheckBox x:Name="VolumeBoostCheckBox"
+            Content="{x:Static loc:ViewText.EnableVolumeBoost}"
+            IsChecked="{Binding IsVolumeBoostEnabled, Mode=TwoWay}"
+            automation:AutomationProperties.Name="{x:Static loc:ViewText.EnableVolumeBoost}"
+            automation:AutomationProperties.HelpText="{x:Static loc:ViewText.VolumeBoostHelp}"
+            automation:AutomationProperties.AutomationId="settings-volume-boost" />
+        <TextBlock Text="{x:Static loc:ViewText.VolumeBoostHelp}" TextWrapping="Wrap" />
+
         <TextBlock Classes="section-heading" Text="{x:Static loc:ViewText.NetworkBuffer}" automation:AutomationProperties.HeadingLevel="2" />
         <StackPanel>
           <Label Classes="field-label" Content="{x:Static loc:ViewText.HLSQualityLimitInMbpsZero}" Target="VariantCapBox" />

@@ -99,6 +99,8 @@ public sealed class SettingsWindowViewModel : ObservableObject
 
     public LanguageOption SelectedLanguage { get; set; }
 
+    public bool IsVolumeBoostEnabled { get; set; }
+
     public IReadOnlyList<ChannelSortOption> SortOptions { get; }
 
     public IReadOnlyList<AudioFormatOption> AudioFormats { get; }

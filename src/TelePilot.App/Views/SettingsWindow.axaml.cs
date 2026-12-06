@@ -21,8 +21,8 @@ public sealed partial class SettingsWindow : Window
         LanguagePicker.PreviousTabTarget = SaveButton;
         LanguagePicker.NextTabTarget = SortPicker;
         SortPicker.PreviousTabTarget = LanguagePicker;
-        SortPicker.NextTabTarget = VariantCapBox;
-        VariantCapBox.PreviousTabTarget = SortPicker;
+        SortPicker.NextTabTarget = VolumeBoostCheckBox;
+        VariantCapBox.PreviousTabTarget = VolumeBoostCheckBox;
         VariantCapBox.NextTabTarget = ExternalEpgUrlBox;
         ExternalEpgUrlBox.PreviousTabTarget = VariantCapBox;
         ExternalEpgUrlBox.NextTabTarget = RecordingDirectoryBox;

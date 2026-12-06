@@ -1247,6 +1247,65 @@ public sealed class MainWindowPlaybackNavigationTests
     }
 
     [AvaloniaFact]
+    public async Task RapidNextStepsPastPendingChannelEvenWhenOldStreamEndsDuringPreparation()
+    {
+        var sourceId = PlaylistSourceId.New();
+        var source = new PlaylistSource(sourceId, "Test playlist", PlaylistSourceKind.File, "test.m3u");
+        Channel[] channels =
+        [
+            new(ChannelId.New(), sourceId, "First", "https://example.test/1"),
+            new(ChannelId.New(), sourceId, "Second", "https://example.test/2"),
+            new(ChannelId.New(), sourceId, "Third", "https://example.test/3"),
+        ];
+        var playback = new ControllablePlaybackService();
+        playback.CompletePlay();
+        var status = new RecordingAccessibleStatusService();
+        using var model = new MainWindowViewModel(
+            new FixedPlaylistService(PlaylistLoadResult.Success(
+                new PlaylistParseResult(new PlaylistHeader(), channels, [], "UTF-8", 0))),
+            new FixedPlaylistSourceStore(source), playback, new EmptyEpgSourceManager(),
+            new NoOpWindowService(), status, new FocusCoordinator());
+
+        await model.InitializeAsync();
+        await model.PlaySelectedCommand.ExecuteAsync(null);
+        Dispatcher.UIThread.RunJobs();
+        var prepare = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        playback.Preparation = prepare;
+        var step1 = model.NextChannelCommand.ExecuteAsync(null);
+        Task? step2 = null;
+        try
+        {
+            Assert.False(step1.IsCompleted);
+            Assert.Equal("Second", model.SelectedChannel?.Name);
+            Assert.True(model.NextChannelCommand.CanExecute(null));
+            step2 = model.NextChannelCommand.ExecuteAsync(null);
+            Assert.False(step2.IsCompleted);
+            Assert.Equal("Third", model.SelectedChannel?.Name);
+
+            playback.Publish(PlaybackSnapshot.Initial with
+            {
+                State = PlaybackState.Error,
+                IsTerminal = true,
+                TerminalSequence = 12,
+                StatusMessage = "The old input ended.",
+            });
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(model.IsPlayerViewVisible);
+            Assert.NotEqual("The old input ended.", status.AlertMessage);
+        }
+        finally
+        {
+            prepare.TrySetResult();
+            await step1.WaitAsync(TimeSpan.FromSeconds(3));
+            if (step2 is not null) await step2.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(channels[2].Id, playback.Current.ChannelId);
+        Assert.True(model.IsPlayerViewVisible);
+    }
+
+    [AvaloniaFact]
     public async Task StopThenPlayAnotherChannelRequestsACompleteSecondPlayerActivation()
     {
         var sourceId = PlaylistSourceId.New();
@@ -1363,6 +1422,57 @@ public sealed class MainWindowPlaybackNavigationTests
                 $"Odtwarzanie zatrzymane. Zaznaczony kanał: {viewModel.SelectedChannel!.AccessibleName}.";
             Assert.Equal([expectedAnnouncement, expectedAnnouncement], status.Announcements);
         }
+    }
+
+    [AvaloniaFact]
+    public async Task PendingPlayDoesNotDisableEnterAndStaleFailureDoesNotHideReplacement()
+    {
+        var sourceId = PlaylistSourceId.New();
+        var source = new PlaylistSource(sourceId, "Test playlist", PlaylistSourceKind.File, "test.m3u");
+        var first = new Channel(ChannelId.New(), sourceId, "First", "https://example.test/1");
+        var second = new Channel(ChannelId.New(), sourceId, "Second", "https://example.test/2");
+        var firstConnecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstResult = new TaskCompletionSource<PlaybackCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var playback = new ImmediatePlaybackService
+        {
+            BeforePlayCompletes = channel =>
+            {
+                if (channel.Id != first.Id)
+                    return Task.FromResult(PlaybackCommandResult.Success());
+                firstConnecting.TrySetResult();
+                return firstResult.Task;
+            },
+        };
+        var status = new RecordingAccessibleStatusService();
+        using var model = new MainWindowViewModel(
+            new FixedPlaylistService(PlaylistLoadResult.Success(
+                new PlaylistParseResult(new PlaylistHeader(), [first, second], [], "UTF-8", 0))),
+            new FixedPlaylistSourceStore(source), playback, new EmptyEpgSourceManager(),
+            new NoOpWindowService(), status, new FocusCoordinator());
+
+        await model.InitializeAsync();
+        var stalled = model.PlaySelectedCommand.ExecuteAsync(null);
+        try
+        {
+            await firstConnecting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.False(stalled.IsCompleted);
+
+            model.SelectedChannel = model.Channels[1];
+            // This is the same CanExecute check as the window's Enter handler.
+            Assert.True(model.PlaySelectedCommand.CanExecute(null));
+            await model.PlaySelectedCommand.ExecuteAsync(null).WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        finally
+        {
+            firstResult.TrySetResult(PlaybackCommandResult.Rejected("Stale synthetic failure."));
+            await stalled.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(["First", "Second"], playback.PlayedChannelNames);
+        Assert.Equal(second.Id, playback.Current.ChannelId);
+        Assert.True(model.IsPlayerViewVisible);
+        Assert.DoesNotContain("Stale synthetic failure.", status.StatusMessage ?? "");
     }
 
     [AvaloniaFact]
@@ -1772,6 +1882,50 @@ public sealed class MainWindowPlaybackNavigationTests
     }
 
     [AvaloniaFact]
+    public async Task BoostedVolumeUpdatesAccessibleSliderAndKeyboardCeiling()
+    {
+        var source = new PlaylistSource(PlaylistSourceId.New(), "Test playlist", PlaylistSourceKind.File, "test.m3u");
+        var playback = new ControllablePlaybackService();
+        playback.CompletePlay();
+        using var model = new MainWindowViewModel(
+            new FixedPlaylistService(CreatePlaylist(source, "Test channel")), new FixedPlaylistSourceStore(source),
+            playback, new EmptyEpgSourceManager(), new NoOpWindowService(), new RecordingAccessibleStatusService(),
+            new FocusCoordinator());
+        var window = new MainWindow { DataContext = model };
+        try
+        {
+            window.Show();
+            await model.InitializeAsync();
+            await model.PlaySelectedCommand.ExecuteAsync(null);
+            Dispatcher.UIThread.RunJobs();
+            var slider = Assert.IsType<Slider>(window.FindControl<Slider>("VolumeSlider"));
+            var range = Assert.IsAssignableFrom<IRangeValueProvider>(ControlAutomationPeer.CreatePeerForElement(slider));
+            await model.SetVolumeAsync(145);
+            Assert.Equal(100, range.Maximum);
+            Assert.Equal(100, range.Value);
+
+            playback.Publish(playback.Current with { IsVolumeBoostEnabled = true });
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(150, range.Maximum);
+            Assert.Equal(100, range.Value);
+            await model.VolumeUpCommand.ExecuteAsync(null);
+            Assert.Equal(105, range.Value);
+            await model.SetVolumeAsync(155);
+            Assert.Equal(150, range.Value);
+
+            playback.Publish(playback.Current with { IsVolumeBoostEnabled = false, Volume = 100 });
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(100, range.Maximum);
+            Assert.Equal(100, range.Value);
+            Assert.Equal([100, 105, 150], playback.SetVolumeCalls);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
     public async Task SliderCanReturnToPreviousVolumeWhilePlaybackWorkerIsBusy()
     {
         var source = new PlaylistSource(PlaylistSourceId.New(), "Test playlist", PlaylistSourceKind.File, "test.m3u");
@@ -2067,6 +2221,8 @@ public sealed class MainWindowPlaybackNavigationTests
     {
         public TaskCompletionSource? Preparation { get; init; }
 
+        public Func<Channel, Task<PlaybackCommandResult>>? BeforePlayCompletes { get; init; }
+
         public Task PrepareAsync(CancellationToken cancellationToken = default) => Preparation?.Task ?? Task.CompletedTask;
 
         public PlaybackSnapshot Current { get; private set; } = PlaybackSnapshot.Initial;
@@ -2096,7 +2252,7 @@ public sealed class MainWindowPlaybackNavigationTests
                 true,
                 $"Odtwarzanie kanału {channel.Name}.");
             StateChanged?.Invoke(this, new PlaybackStateChangedEventArgs(Current));
-            return Task.FromResult(PlaybackCommandResult.Success());
+            return BeforePlayCompletes?.Invoke(channel) ?? Task.FromResult(PlaybackCommandResult.Success());
         }
 
         public Task StopAsync(CancellationToken cancellationToken = default)

@@ -47,6 +47,10 @@ public interface IPlaybackService : IAsyncDisposable
         int volume,
         CancellationToken cancellationToken = default);
 
+    Task SetVolumeBoostEnabledAsync(
+        bool enabled,
+        CancellationToken cancellationToken = default) => Task.CompletedTask;
+
     Task SetMutedAsync(
         bool isMuted,
         CancellationToken cancellationToken = default);
