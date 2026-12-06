@@ -276,14 +276,24 @@ import TelePilotRecording
         if speak && playlistManager?.window?.isKeyWindow != true { announce(text, window: window) }
     }
     func updateGroups() {
-        let old = groupPopup.titleOfSelectedItem
-        groupPopup.removeAllItems(); groupPopup.addItem(withTitle: l("Wszystkie grupy", "All Groups"))
+        let old = groupPopup.selectedItem?.representedObject as? String
+        let allGroupsTitle = l("Wszystkie grupy", "All Groups")
+        groupPopup.removeAllItems(); groupPopup.addItem(withTitle: allGroupsTitle)
         let channels = selectedSource.flatMap { playlists[$0.id]?.channels } ?? []
         let groups = channels.reduce(into: Set<String>()) { groups, channel in
             if !channel.group.isEmpty { groups.insert(channel.group) }
         }
-        groupPopup.addItems(withTitles: groups.sorted())
-        if let old { groupPopup.selectItem(withTitle: old) }
+        for group in groups.sorted() {
+            let title = group == allGroupsTitle ? "\(group) — \(l("grupa", "group"))" : group
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = group
+            groupPopup.menu?.addItem(item)
+        }
+        if let old, let item = groupPopup.itemArray.first(where: { $0.representedObject as? String == old }) {
+            groupPopup.select(item)
+        } else {
+            groupPopup.selectItem(at: 0)
+        }
     }
     @objc func filterChanged() { applyFilter() }
     func controlTextDidChange(_ obj: Notification) {
@@ -295,7 +305,7 @@ import TelePilotRecording
         let id = selectedChannel?.id
         let channels = section == 1 ? favoriteChannels : (selectedSource.flatMap { playlists[$0.id]?.channels } ?? [])
         let query = searchKey(search.stringValue)
-        let group = section == 1 || groupPopup.indexOfSelectedItem <= 0 ? nil : groupPopup.titleOfSelectedItem
+        let group = section == 1 ? nil : groupPopup.selectedItem?.representedObject as? String
         if group == nil && query.isEmpty {
             rows = channels
         } else {

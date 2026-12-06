@@ -9,11 +9,6 @@ public sealed class FfmpegRecordingServiceTests
     [Fact]
     public async Task RejectedSecondStart_DoesNotCompleteOrChangeActiveRecording()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            Assert.Skip("Syntetyczny proces testowy wymaga Windows PowerShell.");
-        }
-
         await using var service = CreateService(waitForStop: true, exitCode: 0);
         var states = new ConcurrentQueue<RecordingState>();
         service.ProgressChanged += (_, progress) => states.Enqueue(progress.State);
@@ -32,11 +27,6 @@ public sealed class FfmpegRecordingServiceTests
     [Fact]
     public async Task FailedStop_ReportsErrorOnceAndNeverClaimsSuccess()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            Assert.Skip("Syntetyczny proces testowy wymaga Windows PowerShell.");
-        }
-
         await using var service = CreateService(waitForStop: true, exitCode: 7);
         var states = new ConcurrentQueue<RecordingState>();
         service.ProgressChanged += (_, progress) => states.Enqueue(progress.State);
@@ -52,11 +42,6 @@ public sealed class FfmpegRecordingServiceTests
     [Fact]
     public async Task RapidProcessExit_AlwaysPublishesRecordingBeforeCompletionAndCanRestart()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            Assert.Skip("Syntetyczny proces testowy wymaga Windows PowerShell.");
-        }
-
         await using var service = CreateService(waitForStop: false, exitCode: 0);
         var states = new ConcurrentQueue<RecordingState>();
         service.ProgressChanged += (_, progress) => states.Enqueue(progress.State);
@@ -75,6 +60,23 @@ public sealed class FfmpegRecordingServiceTests
         }), states);
     }
 
+    [Fact]
+    public async Task BrokenProgressObserverDoesNotInterruptRecordingOrCompletion()
+    {
+        await using var service = CreateService(waitForStop: true, exitCode: 0);
+        var observed = new ConcurrentQueue<RecordingState>();
+        service.ProgressChanged += (_, _) => throw new InvalidOperationException("A failing observer.");
+        service.ProgressChanged += (_, progress) => observed.Enqueue(progress.State);
+
+        await service.StartAsync("synthetic", CreateRequest(), TestContext.Current.CancellationToken);
+        await service.StopAsync(TestContext.Current.CancellationToken);
+
+        var terminal = await service.WaitForCompletionAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(RecordingState.Completed, terminal.State);
+        Assert.Equal([RecordingState.Preparing, RecordingState.Recording, RecordingState.Stopping,
+            RecordingState.Completed], observed);
+    }
+
     private static FfmpegRecordingService CreateService(bool waitForStop, int exitCode) =>
         new(new SyntheticProcessBuilder(waitForStop, exitCode), NullLogger<FfmpegRecordingService>.Instance);
 
@@ -86,6 +88,12 @@ public sealed class FfmpegRecordingServiceTests
     {
         public FfmpegCommand Build(string executablePath, RecordingRequest request, string outputPath)
         {
+            if (!OperatingSystem.IsWindows())
+            {
+                var unixScript = (waitForStop ? "read -r ignored; " : string.Empty)
+                    + FormattableString.Invariant($"exit {exitCode}");
+                return new("/bin/sh", ["-c", unixScript]);
+            }
             var powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
             var script = (waitForStop ? "[Console]::ReadLine() | Out-Null; " : string.Empty)
                 + FormattableString.Invariant($"exit {exitCode}");

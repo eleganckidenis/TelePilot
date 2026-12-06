@@ -1,9 +1,12 @@
 using System.ComponentModel;
+using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
+using Avalonia.Threading;
 using TelePilot.App.Accessibility;
 using TelePilot.App.Models;
 using TelePilot.App.Services;
 using TelePilot.App.ViewModels;
+using TelePilot.App.Views;
 using TelePilot.Core.Contracts;
 using TelePilot.Core.Models;
 using TelePilot.Epg.Models;
@@ -147,6 +150,56 @@ public sealed class MainWindowSourceRemovalTests
         Assert.DoesNotContain(privateUrl, status.AlertMessage, StringComparison.Ordinal);
         Assert.NotEmpty(windowService.Message);
         Assert.DoesNotContain(privateUrl, windowService.Message, StringComparison.Ordinal);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlaylistManager_AsyncInitialAddRespectsKeyboardFocus(bool moveFocus)
+    {
+        var saving = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new MutablePlaylistSourceStore { BeforeSave = () => saving.Task };
+        var windowService = new ConfirmationWindowService(confirmResult: false)
+        {
+            UrlSource = new PlaylistSourceInput("Nowa", new Uri("https://example.test/playlist.m3u"), true),
+        };
+        using var viewModel = new MainWindowViewModel(
+            new SourceAwarePlaylistService(), store, new NoOpPlaybackService(), new EmptyEpgSourceManager(),
+            windowService, new RecordingAccessibleStatusService(), new FocusCoordinator());
+        var manager = new PlaylistManagerWindow
+        {
+            DataContext = viewModel,
+            InitialAction = PlaylistManagerAction.AddUrl,
+        };
+
+        try
+        {
+            manager.Show();
+            manager.Activate();
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(manager.IsActive);
+            Assert.True(viewModel.AddUrlSourceCommand.IsRunning);
+            var close = Assert.IsType<Button>(manager.FindControl<Button>("CloseButton"));
+            if (moveFocus)
+            {
+                Assert.True(close.Focus());
+            }
+
+            saving.SetResult();
+            await viewModel.AddUrlSourceCommand.ExecutionTask!;
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Single(viewModel.Sources);
+            Control expectedFocus = moveFocus
+                ? close
+                : Assert.IsType<ListBox>(manager.FindControl<ListBox>("SourcesList"));
+            Assert.True(expectedFocus.IsKeyboardFocusWithin);
+        }
+        finally
+        {
+            saving.TrySetResult();
+            manager.Close();
+        }
     }
 
     [AvaloniaFact]
@@ -423,6 +476,8 @@ public sealed class MainWindowSourceRemovalTests
 
         public Exception? SaveException { get; init; }
 
+        public Func<Task>? BeforeSave { get; init; }
+
         public Task<IReadOnlyList<PlaylistSource>> GetAllAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult<IReadOnlyList<PlaylistSource>>([.. sourceItems]);
 
@@ -459,16 +514,20 @@ public sealed class MainWindowSourceRemovalTests
                 : Task.FromException(RefreshException);
         }
 
-        public Task SaveAsync(PlaylistSource source, CancellationToken cancellationToken = default)
+        public async Task SaveAsync(PlaylistSource source, CancellationToken cancellationToken = default)
         {
             if (SaveException is not null)
             {
-                return Task.FromException(SaveException);
+                throw SaveException;
+            }
+
+            if (BeforeSave is not null)
+            {
+                await BeforeSave().WaitAsync(cancellationToken);
             }
 
             sourceItems.RemoveAll(candidate => candidate.Id == source.Id);
             sourceItems.Add(source);
-            return Task.CompletedTask;
         }
 
         public Task<bool> RemoveAsync(PlaylistSourceId sourceId, CancellationToken cancellationToken = default)

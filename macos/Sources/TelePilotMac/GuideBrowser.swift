@@ -53,8 +53,25 @@ import TelePilotCore
         let previous = id ?? channel?.id
         channels = !archive ? owner.allChannels : owner.selectedSource.flatMap { owner.playlists[$0.id]?.channels } ?? []
         if archive && showAll.state == .off { channels = channels.filter { CatchUp.availability(channel: $0, profile: owner.profile(for: $0)).supported } }
-        channelPopup.removeAllItems(); channelPopup.addItems(withTitles: channels.map(\.name))
-        if let i = channels.firstIndex(where: { $0.id == previous }) { channelPopup.selectItem(at: i) }
+        channelPopup.removeAllItems()
+        let nameCounts = channels.reduce(into: [String: Int]()) { $0[$1.name, default: 0] += 1 }
+        var occurrences: [String: Int] = [:]
+        for channel in channels {
+            let title: String
+            if nameCounts[channel.name, default: 0] > 1 {
+                occurrences[channel.name, default: 0] += 1
+                let context = channel.group.isEmpty ? "" : " — \(channel.group)"
+                title = "\(channel.name)\(context) (\(occurrences[channel.name, default: 0]))"
+            } else {
+                title = channel.name
+            }
+            // NSPopUpButton.addItems(withTitles:) silently replaces duplicate
+            // titles, breaking the correspondence between rows and channels.
+            channelPopup.menu?.addItem(NSMenuItem(title: title, action: nil, keyEquivalent: ""))
+        }
+        if !channels.isEmpty {
+            channelPopup.selectItem(at: channels.firstIndex(where: { $0.id == previous }) ?? 0)
+        }
         reloadProgrammes()
     }
     @objc func channelChanged() { reloadProgrammes() }

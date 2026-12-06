@@ -81,7 +81,7 @@ public sealed record PlaybackAudioSettings(
     int Volume = 100, bool IsMuted = false, bool IsVolumeBoostEnabled = false)
 {
     public const int StandardVolumeLimit = 100;
-    public const int BoostedVolumeLimit = 150;
+    public const int BoostedVolumeLimit = 200;
 
     public static int GetVolumeLimit(bool isVolumeBoostEnabled) =>
         isVolumeBoostEnabled ? BoostedVolumeLimit : StandardVolumeLimit;

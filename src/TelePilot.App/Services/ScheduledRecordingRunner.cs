@@ -27,11 +27,12 @@ internal static class ScheduledRecordingRunner
             NullLogger<JsonSettingsStore<ScheduledRecordingSettings>>.Instance);
         using var scheduledStore = new ScheduledRecordingStore(scheduleSettingsStore);
         var entry = await scheduledStore.GetAsync(recordingId, cancellationToken).ConfigureAwait(false);
-        if (entry is null || entry.Status is ScheduledRecordingStatus.Cancelled or ScheduledRecordingStatus.Completed)
+        if (entry is null || entry.Status != ScheduledRecordingStatus.Scheduled)
         {
             return 2;
         }
 
+        var ownedStatus = ScheduledRecordingStatus.Scheduled;
         try
         {
             var now = DateTimeOffset.Now;
@@ -42,15 +43,23 @@ internal static class ScheduledRecordingRunner
 
             if (DateTimeOffset.Now >= entry.End)
             {
-                await scheduledStore.SaveAsync(
-                    entry with
-                    {
-                        Status = ScheduledRecordingStatus.Failed,
-                        LastError = T("Zadanie uruchomiło się po czasie zakończenia nagrania.", "The task started after the recording was due to end."),
-                    },
-                    CancellationToken.None).ConfigureAwait(false);
-                return 3;
+                var expired = await scheduledStore.TryTransitionAsync(recordingId, ScheduledRecordingStatus.Scheduled,
+                    ScheduledRecordingStatus.Failed,
+                    T("Zadanie uruchomiło się po czasie zakończenia nagrania.", "The task started after the recording was due to end."),
+                    CancellationToken.None)
+                    .ConfigureAwait(false);
+                return expired is null ? 2 : 3;
             }
+
+            // The scheduled row might have been canceled, removed, or
+            // claimed by another runner while this invocation was waiting.
+            cancellationToken.ThrowIfCancellationRequested();
+            var claimed = await scheduledStore.TryTransitionAsync(recordingId, ScheduledRecordingStatus.Scheduled,
+                ScheduledRecordingStatus.Recording, cancellationToken: CancellationToken.None).ConfigureAwait(false);
+            if (claimed is null)
+                return 2;
+            entry = claimed;
+            ownedStatus = ScheduledRecordingStatus.Recording;
 
             var protector = new WindowsCurrentUserDataProtector();
             var streamUrl = protector.Unprotect(entry.ProtectedStreamUrl);
@@ -89,9 +98,6 @@ internal static class ScheduledRecordingRunner
                 recordingPreferences,
                 entry.Start);
 
-            await scheduledStore.SaveAsync(
-                entry with { Status = ScheduledRecordingStatus.Recording, LastError = null },
-                CancellationToken.None).ConfigureAwait(false);
             await using var recordingService = new FfmpegRecordingService(
                 new FfmpegArgumentBuilder(),
                 NullLogger<FfmpegRecordingService>.Instance);
@@ -114,31 +120,20 @@ internal static class ScheduledRecordingRunner
             }
 
             await recordingService.StopAsync(CancellationToken.None).ConfigureAwait(false);
-            await scheduledStore.SaveAsync(
-                entry with { Status = ScheduledRecordingStatus.Completed, LastError = null },
-                CancellationToken.None).ConfigureAwait(false);
+            await scheduledStore.TryTransitionAsync(recordingId, ScheduledRecordingStatus.Recording,
+                ScheduledRecordingStatus.Completed, cancellationToken: CancellationToken.None).ConfigureAwait(false);
             return 0;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            await scheduledStore.SaveAsync(
-                entry with
-                {
-                    Status = ScheduledRecordingStatus.Failed,
-                    LastError = T("Nagrywanie zostało przerwane.", "Recording interrupted."),
-                },
-                CancellationToken.None).ConfigureAwait(false);
+            await scheduledStore.TryTransitionAsync(recordingId, ownedStatus, ScheduledRecordingStatus.Failed,
+                T("Nagrywanie zostało przerwane.", "Recording interrupted."), CancellationToken.None).ConfigureAwait(false);
             return 4;
         }
         catch (Exception exception)
         {
-            await scheduledStore.SaveAsync(
-                entry with
-                {
-                    Status = ScheduledRecordingStatus.Failed,
-                    LastError = CreateSafeError(exception),
-                },
-                CancellationToken.None).ConfigureAwait(false);
+            await scheduledStore.TryTransitionAsync(recordingId, ownedStatus, ScheduledRecordingStatus.Failed,
+                CreateSafeError(exception), CancellationToken.None).ConfigureAwait(false);
             return 1;
         }
     }

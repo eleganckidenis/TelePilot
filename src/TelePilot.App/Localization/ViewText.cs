@@ -1,3 +1,4 @@
+using TelePilot.Core.Models;
 using static TelePilot.Core.Localization.Localizer;
 
 namespace TelePilot.App.Localization;
@@ -289,7 +290,9 @@ public static class ViewText
     public static string Volume => T("_Głośność", "_Volume");
     public static string Volume2 => T("Głośność", "Volume");
     public static string PlaybackAudio => T("Dźwięk odtwarzacza", "Playback audio");
-    public static string EnableVolumeBoost => T("Zezwalaj na głośność do 150 procent", "Allow volume up to 150 percent");
+    public static string EnableVolumeBoost => T(
+        $"Zezwalaj na głośność do {PlaybackAudioSettings.BoostedVolumeLimit} procent",
+        $"Allow volume up to {PlaybackAudioSettings.BoostedVolumeLimit} percent");
     public static string VolumeBoostHelp => T(
         "Ta opcja podnosi limit, ale nie zmienia bieżącej głośności. Powyżej 100 procent dźwięk może być zniekształcony. Zwiększaj głośność stopniowo.",
         "This raises the limit without changing the current volume. Above 100 percent, audio may distort. Raise the volume gradually.");

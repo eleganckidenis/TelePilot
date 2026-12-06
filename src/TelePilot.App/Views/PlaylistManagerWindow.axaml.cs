@@ -44,8 +44,12 @@ public sealed partial class PlaylistManagerWindow : Window
         };
         if (command is not null)
         {
+            var initialFocus = FocusManager?.GetFocusedElement();
             await command.ExecuteAsync(null);
-            if (IsVisible && IsActive)
+            // Saving and loading can outlive the nested picker, while keyboard
+            // users can already navigate this window again.
+            var currentFocus = FocusManager?.GetFocusedElement();
+            if (IsVisible && IsActive && (currentFocus is null || ReferenceEquals(currentFocus, initialFocus)))
             {
                 FocusSourceOrAdd();
             }

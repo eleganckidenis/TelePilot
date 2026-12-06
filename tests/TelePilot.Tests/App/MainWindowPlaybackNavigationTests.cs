@@ -1906,18 +1906,18 @@ public sealed class MainWindowPlaybackNavigationTests
 
             playback.Publish(playback.Current with { IsVolumeBoostEnabled = true });
             Dispatcher.UIThread.RunJobs();
-            Assert.Equal(150, range.Maximum);
+            Assert.Equal(200, range.Maximum);
             Assert.Equal(100, range.Value);
             await model.VolumeUpCommand.ExecuteAsync(null);
             Assert.Equal(105, range.Value);
-            await model.SetVolumeAsync(155);
-            Assert.Equal(150, range.Value);
+            await model.SetVolumeAsync(205);
+            Assert.Equal(200, range.Value);
 
             playback.Publish(playback.Current with { IsVolumeBoostEnabled = false, Volume = 100 });
             Dispatcher.UIThread.RunJobs();
             Assert.Equal(100, range.Maximum);
             Assert.Equal(100, range.Value);
-            Assert.Equal([100, 105, 150], playback.SetVolumeCalls);
+            Assert.Equal([100, 105, 200], playback.SetVolumeCalls);
         }
         finally
         {

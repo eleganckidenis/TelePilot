@@ -57,6 +57,73 @@ public sealed class ScheduleRecordingTests
     }
 
     [Fact]
+    public async Task ScheduleStore_WaitingRunnerCannotRecreateCancelledOrRemovedEntry()
+    {
+        var directory = Directory.CreateTempSubdirectory("telepilot-schedule-claim-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "schedule.json");
+            using var runner = CreateStore(path);
+            using var ui = CreateStore(path);
+            var token = TestContext.Current.CancellationToken;
+            var canceled = CreateEntry();
+            var removed = CreateEntry();
+            await ui.SaveAsync(canceled, token);
+            await ui.SaveAsync(removed, token);
+
+            // Both launches have read a pending row but have not yet claimed it.
+            Assert.Equal(ScheduledRecordingStatus.Scheduled, (await runner.GetAsync(canceled.Id, token))?.Status);
+            Assert.Equal(ScheduledRecordingStatus.Scheduled, (await runner.GetAsync(removed.Id, token))?.Status);
+            Assert.NotNull(await ui.TryTransitionAsync(canceled.Id, ScheduledRecordingStatus.Scheduled,
+                ScheduledRecordingStatus.Cancelled, cancellationToken: token));
+            Assert.True(await ui.RemoveAsync(removed.Id, token));
+
+            Assert.Null(await runner.TryTransitionAsync(canceled.Id, ScheduledRecordingStatus.Scheduled,
+                ScheduledRecordingStatus.Recording, cancellationToken: token));
+            Assert.Null(await runner.TryTransitionAsync(removed.Id, ScheduledRecordingStatus.Scheduled,
+                ScheduledRecordingStatus.Recording, cancellationToken: token));
+            Assert.Equal(ScheduledRecordingStatus.Cancelled, (await ui.GetAsync(canceled.Id, token))?.Status);
+            Assert.Null(await ui.GetAsync(removed.Id, token));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ScheduleStore_ExactlyOneRunnerClaimsAndRecordingCannotBeCancelled()
+    {
+        var directory = Directory.CreateTempSubdirectory("telepilot-schedule-claim-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "schedule.json");
+            using var first = CreateStore(path);
+            using var second = CreateStore(path);
+            var token = TestContext.Current.CancellationToken;
+            var entry = CreateEntry();
+            await first.SaveAsync(entry, token);
+
+            var claims = await Task.WhenAll(first.TryTransitionAsync(entry.Id, ScheduledRecordingStatus.Scheduled,
+                ScheduledRecordingStatus.Recording, cancellationToken: token),
+                second.TryTransitionAsync(entry.Id, ScheduledRecordingStatus.Scheduled,
+                    ScheduledRecordingStatus.Recording, cancellationToken: token));
+
+            Assert.Single(claims, claim => claim is not null);
+            Assert.Null(await second.TryTransitionAsync(entry.Id, ScheduledRecordingStatus.Scheduled,
+                ScheduledRecordingStatus.Cancelled, cancellationToken: token));
+            Assert.Equal(ScheduledRecordingStatus.Recording, (await second.GetAsync(entry.Id, token))?.Status);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static ScheduledRecordingStore CreateStore(string path) => new(new JsonSettingsStore<ScheduledRecordingSettings>(
+        path, static () => new(), NullLogger<JsonSettingsStore<ScheduledRecordingSettings>>.Instance));
+
+    [Fact]
     public void ViewModel_RejectsEndBeforeStart()
     {
         var channel = new ChannelListItemViewModel(Guid.NewGuid().ToString("D"), "TTV", "Ogólne");

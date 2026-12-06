@@ -298,6 +298,7 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
         CancellationToken cancellationToken)
     {
         Volatile.Write(ref _status, new EpgServiceStatus(EpgServiceState.Refreshing, previousStatus.CacheMetadata));
+        var previousSnapshot = Volatile.Read(ref _snapshot);
         List<SourceDocument> documents = [];
         List<SourceFailure> failures = [];
 
@@ -310,7 +311,7 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
                 {
                     await using Stream stream = await source.OpenReadAsync(cancellationToken).ConfigureAwait(false);
                     XmlTvDocument document = await _parser.ParseAsync(stream, cancellationToken).ConfigureAwait(false);
-                    documents.Add(new SourceDocument(source.Description, document));
+                    documents.Add(new SourceDocument(source, document));
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -319,10 +320,16 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
                 catch (Exception exception)
                 {
                     failures.Add(new SourceFailure(source.Description, exception.GetType().Name));
+                    // A healthy sibling feed should not erase a failed feed's
+                    // last good guide. The cache is scoped to this source set.
+                    if (previousSnapshot?.Documents.TryGetValue(source, out var cached) == true)
+                    {
+                        documents.Add(new SourceDocument(source, cached));
+                    }
                 }
             }
 
-            if (documents.Count == 0)
+            if (failures.Count == sources.Length)
             {
                 string exceptionType = failures.Count == 1 ? failures[0].ExceptionType : "MultipleSources";
                 SetFailedStatus($"EPG refresh failed ({exceptionType}).");
@@ -339,7 +346,7 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
                 merged.Channels.Count,
                 merged.Programmes.Count,
                 failures.Count == 0 ? null : "Some EPG sources could not be refreshed.");
-            EpgSnapshot snapshot = new(merged, cancellationToken);
+            EpgSnapshot snapshot = new(merged, documents, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             Volatile.Write(ref _snapshot, snapshot);
             Volatile.Write(
@@ -404,7 +411,7 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
 
     private IEpgDataSource ResolveSource(string source, Uri? baseUri)
     {
-        if (source.StartsWith("//", StringComparison.Ordinal) &&
+        if (source.StartsWith('/') &&
             baseUri is not null &&
             (baseUri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
                 baseUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
@@ -541,7 +548,7 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
 
             warnings.AddRange(sourceDocument.Document.Warnings.Select(warning => new XmlTvParseWarning(
                 warning.LineNumber,
-                $"[{sourceDocument.Description}] {warning.Message}")));
+                $"[{sourceDocument.Source.Description}] {warning.Message}")));
         }
 
         warnings.AddRange(failures.Select(failure => new XmlTvParseWarning(
@@ -613,9 +620,14 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
     {
         private readonly Dictionary<string, Programme[]> _programmesByChannel;
 
-        public EpgSnapshot(XmlTvDocument document, CancellationToken cancellationToken)
+        public EpgSnapshot(XmlTvDocument document, List<SourceDocument> documents, CancellationToken cancellationToken)
         {
             Document = document;
+            Documents = new Dictionary<IEpgDataSource, XmlTvDocument>(ReferenceEqualityComparer.Instance);
+            foreach (var source in documents)
+            {
+                Documents[source.Source] = source.Document;
+            }
             ChannelIndex = new ChannelEpgMatcher.ChannelIndex(document.Channels, cancellationToken);
             _programmesByChannel = document.Programmes
                 .GroupBy(static programme => programme.ChannelId, StringComparer.Ordinal)
@@ -626,6 +638,7 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
         }
 
         public XmlTvDocument Document { get; }
+        public Dictionary<IEpgDataSource, XmlTvDocument> Documents { get; }
 
         public ChannelEpgMatcher.ChannelIndex ChannelIndex { get; }
 
@@ -646,7 +659,7 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
 
     private sealed record ChannelMappingCacheEntry(ChannelEpgMapping? Mapping);
 
-    private sealed record SourceDocument(string Description, XmlTvDocument Document);
+    private sealed record SourceDocument(IEpgDataSource Source, XmlTvDocument Document);
 
     private sealed record SourceFailure(string Description, string ExceptionType);
 

@@ -123,6 +123,17 @@ public sealed class XmlTvParserTests
     }
 
     [Theory]
+    [InlineData("<other/>")]
+    [InlineData("unexpected text")]
+    public async Task ParseAsync_RejectsMalformedTrailingContent(string suffix)
+    {
+        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(
+            "<tv><channel id='valid'><display-name>Valid</display-name></channel></tv>" + suffix));
+        await Assert.ThrowsAsync<System.Xml.XmlException>(() =>
+            new XmlTvParser().ParseAsync(stream, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ParseAsync_CancelInterruptsAStalledBodyRead(bool gzip)

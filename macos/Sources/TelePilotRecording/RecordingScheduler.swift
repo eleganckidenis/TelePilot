@@ -135,7 +135,7 @@ public actor RecordingScheduler {
     public func cancel(_ id: UUID) async throws {
         guard !busy.contains(id) else { throw RecordingError.alreadyRecording }
         busy.insert(id); defer { busy.remove(id) }
-        if let recorder = running[id] { try? await recorder.stop(); running[id] = nil }
+        if let recorder = running[id] { _ = try? await recorder.stop(); running[id] = nil }
         try await remove(id)
     }
     private func remove(_ id: UUID) async throws {
@@ -186,7 +186,7 @@ public actor RecordingScheduler {
             running[id] = nil
             try await remove(id)
         } catch {
-            try? await recorder.stop(); running[id] = nil
+            _ = try? await recorder.stop(); running[id] = nil
             try? await remove(id)
             throw error
         }

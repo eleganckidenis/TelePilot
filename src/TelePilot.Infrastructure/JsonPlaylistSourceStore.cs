@@ -121,7 +121,7 @@ public sealed class JsonPlaylistSourceStore : IPlaylistSourceStore, IDisposable
             var migrations = new List<LegacyFileMigration>();
             try
             {
-                foreach (var persisted in settings.Sources)
+                foreach (var persisted in ReadPersistedSources(settings))
                 {
                     if (!TryRestore(persisted, out var source))
                     {
@@ -240,7 +240,7 @@ public sealed class JsonPlaylistSourceStore : IPlaylistSourceStore, IDisposable
         try
         {
             var settings = await _settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
-            var persistedSource = settings.Sources.LastOrDefault(item => item.Id == sourceId.Value);
+            var persistedSource = ReadPersistedSources(settings).LastOrDefault(item => item.Id == sourceId.Value);
             var sessionSourceExists = _sessionOnlySources.ContainsKey(sourceId);
             var persistedSourceExists = persistedSource is not null;
             if (persistedSourceExists)
@@ -288,7 +288,7 @@ public sealed class JsonPlaylistSourceStore : IPlaylistSourceStore, IDisposable
     private async Task RemovePersistedCopyAsync(PlaylistSourceId sourceId, CancellationToken cancellationToken)
     {
         var settings = await _settingsStore.LoadAsync(cancellationToken).ConfigureAwait(false);
-        if (settings.Sources.Any(item => item.Id == sourceId.Value))
+        if (ReadPersistedSources(settings).Any(item => item.Id == sourceId.Value))
         {
             await _settingsStore.SaveAsync(
                 RemovePersistedSource(settings, sourceId),
@@ -374,7 +374,7 @@ public sealed class JsonPlaylistSourceStore : IPlaylistSourceStore, IDisposable
         {
             Sources =
             [
-                .. settings.Sources.Where(item => item.Id != source.Id.Value),
+                .. ReadPersistedSources(settings).Where(item => item.Id != source.Id.Value),
                 ToPersisted(source),
             ],
         };
@@ -383,11 +383,23 @@ public sealed class JsonPlaylistSourceStore : IPlaylistSourceStore, IDisposable
         PlaylistSourceSettings settings,
         PlaylistSourceId sourceId) => new()
         {
-            Sources = [.. settings.Sources.Where(item => item.Id != sourceId.Value)],
+            Sources = [.. ReadPersistedSources(settings).Where(item => item.Id != sourceId.Value)],
         };
+
+    private static IEnumerable<PersistedPlaylistSource> ReadPersistedSources(PlaylistSourceSettings settings) =>
+        // JSON can supply null for the array or its elements despite the
+        // non-nullable model. Preserve all remaining usable entries.
+        (settings.Sources ?? []).OfType<PersistedPlaylistSource>();
 
     private static bool TryRestore(PersistedPlaylistSource persisted, out PlaylistSource source)
     {
+        if (!Enum.IsDefined(persisted.Kind) ||
+            !(persisted.DownloadTimeoutSeconds > 0 && persisted.DownloadTimeoutSeconds <= TimeSpan.FromHours(1).TotalSeconds))
+        {
+            source = null!;
+            return false;
+        }
+
         try
         {
             source = new PlaylistSource(

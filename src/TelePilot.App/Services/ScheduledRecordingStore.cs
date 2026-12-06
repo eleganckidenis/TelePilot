@@ -11,6 +11,9 @@ public interface IScheduledRecordingStore
 
     Task SaveAsync(ScheduledRecordingEntry entry, CancellationToken cancellationToken = default);
 
+    Task<ScheduledRecordingEntry?> TryTransitionAsync(Guid id, ScheduledRecordingStatus expected,
+        ScheduledRecordingStatus targetStatus, string? lastError = null, CancellationToken cancellationToken = default);
+
     Task<bool> RemoveAsync(Guid id, CancellationToken cancellationToken = default);
 }
 
@@ -103,6 +106,33 @@ public sealed class ScheduledRecordingStore : IScheduledRecordingStore, IDisposa
         }
     }
 
+    public async Task<ScheduledRecordingEntry?> TryTransitionAsync(Guid id, ScheduledRecordingStatus expected,
+        ScheduledRecordingStatus targetStatus, string? lastError = null, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using var fileLock = await AcquireFileLockAsync(cancellationToken).ConfigureAwait(false);
+            var settings = await store.LoadAsync(cancellationToken).ConfigureAwait(false);
+            var index = settings.Recordings.FindIndex(entry => entry.Id == id && entry.Status == expected);
+            if (index < 0)
+                return null;
+
+            var updated = settings.Recordings[index] with { Status = targetStatus, LastError = lastError };
+            // The read, status check, and write are one cross-process operation.
+            var recordings = settings.Recordings.ToList();
+            recordings[index] = updated;
+            await store.SaveAsync(new ScheduledRecordingSettings { Recordings = recordings }, cancellationToken)
+                .ConfigureAwait(false);
+            return updated;
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
     public void Dispose()
     {
         if (disposed)
@@ -142,9 +172,9 @@ public sealed class ScheduledRecordingStore : IScheduledRecordingStore, IDisposa
         }
     }
 
-    private static bool IsFileLockContention(IOException exception) =>
-        OperatingSystem.IsWindows() ? (exception.HResult & 0xffff) is 32 or 33
-        // FileShare.None uses flock on Unix: EWOULDBLOCK is exposed as raw errno.
-        : OperatingSystem.IsLinux() ? exception.HResult == 11
-        : OperatingSystem.IsMacOS() && exception.HResult == 35;
+    private static bool IsFileLockContention(IOException exception) => OperatingSystem.IsWindows()
+        ? (exception.HResult & 0xffff) is 32 or 33
+        : OperatingSystem.IsLinux()
+            ? exception.HResult == 11 // EWOULDBLOCK
+            : OperatingSystem.IsMacOS() && exception.HResult == 35; // EWOULDBLOCK
 }

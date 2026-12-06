@@ -68,8 +68,18 @@ public sealed class FfmpegArgumentBuilderTests
 
         var command = _builder.Build("ffmpeg", request, "output.mp3");
 
-        AssertContainsSequence(command.Arguments, "-map", "0:a:2?");
+        AssertContainsSequence(command.Arguments, "-map", "0:a:2");
         Assert.DoesNotContain(command.Arguments, argument => argument.Contains('"', StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void StreamCopyWithKnownCurrentAudioTrack_CannotSilentlyDropAudio()
+    {
+        var request = CreateRequest(RecordingMode.StreamCopy) with { AudioTrackIndex = 3 };
+        var command = _builder.Build("ffmpeg", request, "output.mkv");
+
+        AssertContainsSequence(command.Arguments, "-map", "0:a:3");
+        Assert.DoesNotContain("0:a:3?", command.Arguments);
     }
 
     [Fact]

@@ -70,6 +70,7 @@ struct RecordingTests {
     let directory = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
     let failing = try executable(directory, body: "i=0\nwhile [ $i -lt 3000 ]; do echo 'synthetic-secret' >&2; i=$((i+1)); done\nexit 7\n")
     let recorder = Recorder()
+    #expect(try await !recorder.stop())
     do { _ = try await recorder.start(request(directory), ffmpegPath: failing.path); try await recorder.waitUntilFinished(); Issue.record("Expected process failure") }
     catch { #expect(!error.localizedDescription.contains("synthetic-secret")) }
     let idle = await recorder.isRecording(); #expect(!idle)
@@ -78,8 +79,9 @@ struct RecordingTests {
     let active = await recorder.isRecording(); #expect(active)
     do { _ = try await recorder.start(request(directory), ffmpegPath: working.path); Issue.record("Concurrent start accepted") }
     catch { #expect(error is RecordingError) }
-    try await recorder.stop()
+    #expect(try await recorder.stop())
     let stopped = await recorder.isRecording(); #expect(!stopped)
+    #expect(try await !recorder.stop())
     _ = try await recorder.start(request(directory), ffmpegPath: working.path)
     try await recorder.stop()
 }
@@ -320,7 +322,7 @@ func testRealFFmpegGracefulStopFinalizesM4A() async throws {
         defer { validation.close() }
         try await validation.wait(timeout: 10)
         #expect(validation.process.terminationStatus == 0)
-    } catch { try? await recorder.stop(); throw error }
+    } catch { _ = try? await recorder.stop(); throw error }
 }
 
 }

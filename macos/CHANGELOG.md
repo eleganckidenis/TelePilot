@@ -1,5 +1,9 @@
 # Historia zmian — TelePilot dla Apple Silicon
 
+## 2.1.8
+
+[Release notes in English and Polish / opis zmian po angielsku i po polsku](../CHANGELOG.md#218).
+
 ## 2.1.7
 
 [Release notes in English and Polish / opis zmian po angielsku i po polsku](../CHANGELOG.md#217).

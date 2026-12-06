@@ -84,21 +84,23 @@ public sealed class HttpEpgDataSource : IEpgDataSource
 
     public async ValueTask<Stream> OpenReadAsync(CancellationToken cancellationToken = default)
     {
-        HttpResponseMessage response = await _httpClient.GetAsync(
-                _uri,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken)
-            .ConfigureAwait(false);
-
+        // ResponseHeadersRead ends HttpClient's timeout after headers. Keep the
+        // same deadline alive while the XML parser streams the body as well.
+        var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        lifetime.CancelAfter(_httpClient.Timeout);
+        HttpResponseMessage? response = null;
         try
         {
+            response = await _httpClient.GetAsync(_uri, HttpCompletionOption.ResponseHeadersRead, lifetime.Token)
+                .ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
-            Stream content = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            return new HttpResponseReadStream(content, response);
+            Stream content = await response.Content.ReadAsStreamAsync(lifetime.Token).ConfigureAwait(false);
+            return new HttpResponseReadStream(content, response, lifetime, cancellationToken);
         }
         catch
         {
-            response.Dispose();
+            try { response?.Dispose(); }
+            finally { lifetime.Dispose(); }
             throw;
         }
     }
@@ -107,12 +109,17 @@ public sealed class HttpEpgDataSource : IEpgDataSource
     {
         private readonly Stream _content;
         private readonly HttpResponseMessage _response;
+        private readonly CancellationTokenSource _lifetime;
+        private readonly CancellationToken _callerCancellation;
         private bool _disposed;
 
-        public HttpResponseReadStream(Stream content, HttpResponseMessage response)
+        public HttpResponseReadStream(
+            Stream content, HttpResponseMessage response, CancellationTokenSource lifetime, CancellationToken callerCancellation)
         {
             _content = content;
             _response = response;
+            _lifetime = lifetime;
+            _callerCancellation = callerCancellation;
         }
 
         public override bool CanRead => !_disposed && _content.CanRead;
@@ -141,12 +148,21 @@ public sealed class HttpEpgDataSource : IEpgDataSource
             int offset,
             int count,
             CancellationToken cancellationToken) =>
-            _content.ReadAsync(buffer, offset, count, cancellationToken);
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-        public override ValueTask<int> ReadAsync(
+        public override async ValueTask<int> ReadAsync(
             Memory<byte> buffer,
-            CancellationToken cancellationToken = default) =>
-            _content.ReadAsync(buffer, cancellationToken);
+            CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!cancellationToken.CanBeCanceled || cancellationToken == _callerCancellation)
+            {
+                return await _content.ReadAsync(buffer, _lifetime.Token).ConfigureAwait(false);
+            }
+
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, cancellationToken);
+            return await _content.ReadAsync(buffer, linked.Token).ConfigureAwait(false);
+        }
 
         public override long Seek(long offset, SeekOrigin origin) => _content.Seek(offset, origin);
 
@@ -158,8 +174,9 @@ public sealed class HttpEpgDataSource : IEpgDataSource
         {
             if (!_disposed && disposing)
             {
-                _content.Dispose();
-                _response.Dispose();
+                _disposed = true;
+                try { _response.Dispose(); }
+                finally { _lifetime.Dispose(); }
             }
 
             _disposed = true;
@@ -170,9 +187,13 @@ public sealed class HttpEpgDataSource : IEpgDataSource
         {
             if (!_disposed)
             {
-                await _content.DisposeAsync().ConfigureAwait(false);
-                _response.Dispose();
                 _disposed = true;
+                try { await _content.DisposeAsync().ConfigureAwait(false); }
+                finally
+                {
+                    try { _response.Dispose(); }
+                    finally { _lifetime.Dispose(); }
+                }
             }
 
             await base.DisposeAsync().ConfigureAwait(false);

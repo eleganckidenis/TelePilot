@@ -172,7 +172,9 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
         return SelectedChannel is not null && SelectedDate is not null;
     }
 
-    private async Task LoadAsync()
+    private Task LoadAsync() => LoadAsync(selectCurrentOnly: false);
+
+    private async Task LoadAsync(bool selectCurrentOnly)
     {
         if (disposed)
         {
@@ -206,7 +208,14 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
                 Programs.Add(program);
             }
 
-            SelectedProgram = Programs.FirstOrDefault(program => program.IsNow) ?? Programs.FirstOrDefault();
+            var current = Programs.FirstOrDefault(program => program.IsNow);
+            SelectedProgram = current ?? (selectCurrentOnly ? null : Programs.FirstOrDefault());
+            if (selectCurrentOnly && current is null)
+            {
+                StatusMessage = T($"Kanał {channel.Name}: brak aktualnie emitowanej audycji.", $"{channel.Name}: no program is on air now.");
+                return;
+            }
+
             var context = T($"{date:dddd, d MMMM yyyy}, kanał {channel.Name}", $"{date:dddd, d MMMM yyyy}, channel {channel.Name}");
             StatusMessage = Programs.Count == 0
                 ? T($"{context}: brak audycji.", $"{context}: no programs.")
@@ -275,15 +284,10 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task GoToNowAsync()
+    private Task GoToNowAsync()
     {
         SelectedDate = DateTime.Today;
-        await LoadAsync();
-        SelectedProgram = Programs.FirstOrDefault(program => program.IsNow);
-        if (SelectedProgram is null && SelectedChannel is not null)
-        {
-            StatusMessage = T($"Kanał {SelectedChannel.Name}: brak aktualnie emitowanej audycji.", $"{SelectedChannel.Name}: no program is on air now.");
-        }
+        return LoadAsync(selectCurrentOnly: true);
     }
 
     private async Task ChangeDayAsync(int difference)

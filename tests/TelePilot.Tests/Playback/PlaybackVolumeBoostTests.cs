@@ -32,8 +32,9 @@ public sealed class PlaybackVolumeBoostTests
                 await player.SetVolumeBoostEnabledAsync(true, token);
                 Assert.Equal(65, player.Current.Volume);
                 Assert.True(player.Current.IsMuted);
-                await player.SetVolumeAsync(150, token);
-                Assert.Equal(150, player.Current.Volume);
+                await player.SetVolumeAsync(200, token);
+                Assert.Equal(200, player.Current.Volume);
+                await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => player.SetVolumeAsync(201, token));
             }
 
             using (var store = new PlaybackAudioSettingsStore(path, storeLogger))
@@ -41,7 +42,7 @@ public sealed class PlaybackVolumeBoostTests
                 await using var player = new LibVlcPlaybackService(NullLogger<LibVlcPlaybackService>.Instance, RejectNativeStartup, store);
                 await player.GetPositionAsync(token);
                 Assert.True(player.Current.IsVolumeBoostEnabled);
-                Assert.Equal(150, player.Current.Volume);
+                Assert.Equal(200, player.Current.Volume);
                 var disable = player.SetVolumeBoostEnabledAsync(false, token);
                 var queuedVolume = player.SetVolumeAsync(145, token);
                 await Task.WhenAll(disable, queuedVolume);
@@ -63,6 +64,7 @@ public sealed class PlaybackVolumeBoostTests
     [InlineData(105, 102)]
     [InlineData(125, 108)]
     [InlineData(150, 114)]
+    [InlineData(200, 126)]
     public void BoostedWindowsVolumeMapsToActualVlcAmplification(int percent, int nativePercent)
     {
         Assert.Equal(nativePercent, LibVlcPlaybackService.ToNativeWindowsVolume(percent));

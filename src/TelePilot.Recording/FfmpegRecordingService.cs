@@ -258,7 +258,24 @@ public sealed partial class FfmpegRecordingService : IAsyncDisposable
             _completionSource?.TrySetResult(progress);
         }
 
-        ProgressChanged?.Invoke(this, progress);
+        var subscribers = ProgressChanged;
+        if (subscribers is null)
+            return;
+
+        foreach (EventHandler<RecordingProgress> subscriber in subscribers.GetInvocationList())
+        {
+            try
+            {
+                subscriber(this, progress);
+            }
+            catch (Exception exception)
+            {
+                // In particular, an observer must not throw from the native
+                // process Exited callback or interrupt startup after launch.
+                // Exception messages can carry the configured stream URL.
+                LogProgressSubscriberFailure(_logger, exception.GetType().Name);
+            }
+        }
     }
 
     private void DisposeProcess()
@@ -312,4 +329,10 @@ public sealed partial class FfmpegRecordingService : IAsyncDisposable
         Level = LogLevel.Warning,
         Message = "FFmpeg did not exit in time. The process will be stopped.")]
     private static partial void LogForcedTermination(ILogger logger);
+
+    [LoggerMessage(
+        EventId = 1003,
+        Level = LogLevel.Warning,
+        Message = "A recording progress observer failed ({ExceptionType}).")]
+    private static partial void LogProgressSubscriberFailure(ILogger logger, string exceptionType);
 }

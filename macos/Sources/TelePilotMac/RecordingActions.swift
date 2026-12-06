@@ -26,8 +26,18 @@ extension MainController {
         }
     }
     @objc func stopRecording() {
-        Task { do { try await recorder.stop(); recordingActive = false; recordingLabel.stringValue = l("Nagranie zapisane.", "Recording saved."); setStatus(l("Zakończono nagrywanie.", "Recording finished.")) }
-            catch { recordingActive = false; alert(l("Błąd zakończenia nagrania", "Could Not Finish Recording"), recordingErrorMessage(error), window: window) } }
+        Task {
+            do {
+                guard try await recorder.stop() else { return }
+                recordingActive = false
+                recordingLabel.stringValue = l("Nagranie zapisane.", "Recording saved.")
+                setStatus(l("Zakończono nagrywanie.", "Recording finished."))
+            } catch {
+                recordingActive = false
+                recordingLabel.stringValue = l("Nagrywanie przerwane błędem.", "Recording interrupted by an error.")
+                alert(l("Błąd zakończenia nagrania", "Could Not Finish Recording"), recordingErrorMessage(error), window: window)
+            }
+        }
     }
     @objc func scheduleSelected() { if let channel = activeChannel { scheduleRecording(channel: channel) } }
     func scheduleRecording(channel: Channel, programme: Programme? = nil) {

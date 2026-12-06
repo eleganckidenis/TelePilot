@@ -185,19 +185,22 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
     public async Task CancelScheduledAsync(Guid id, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        var entry = await scheduledStore.GetAsync(id, cancellationToken).ConfigureAwait(false);
-        if (entry is null)
+        // Make the scheduled row non-runnable before deleting the OS task.
+        // An early launch may already be waiting in a separate process.
+        var canceled = await scheduledStore.TryTransitionAsync(id, ScheduledRecordingStatus.Scheduled,
+            ScheduledRecordingStatus.Cancelled, cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (canceled is null)
         {
-            return;
+            var current = await scheduledStore.GetAsync(id, cancellationToken).ConfigureAwait(false);
+            if (current?.Status == ScheduledRecordingStatus.Recording)
+                throw new InvalidOperationException(T("Nie można anulować zadania, które już nagrywa.", "A task that is already recording cannot be canceled."));
+            // If OS task deletion failed last time, allow cleanup to be retried.
+            if (current?.Status != ScheduledRecordingStatus.Cancelled)
+                return;
         }
 
-        if (entry.Status == ScheduledRecordingStatus.Recording)
-        {
-            throw new InvalidOperationException(T("Nie można anulować zadania, które już nagrywa.", "A task that is already recording cannot be canceled."));
-        }
-
-        await taskScheduler.DeleteAsync(id, cancellationToken).ConfigureAwait(false);
-        await scheduledStore.RemoveAsync(id, cancellationToken).ConfigureAwait(false);
+        await taskScheduler.DeleteAsync(id, CancellationToken.None).ConfigureAwait(false);
+        await scheduledStore.RemoveAsync(id, CancellationToken.None).ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()

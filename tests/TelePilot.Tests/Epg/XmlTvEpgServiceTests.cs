@@ -216,7 +216,7 @@ public sealed class XmlTvEpgServiceTests
         Channel channel = CreateChannel("Stacja Łączona");
 
         await service.SetSourcesAsync(
-            ["first.xml?token=secret", "second.xml.gz"],
+            ["/first.xml?token=secret", "second.xml.gz"],
             new Uri("https://epg.example.invalid/guides/playlist.m3u8"),
             TestContext.Current.CancellationToken);
         IReadOnlyList<Programme> merged = await service.GetProgrammesAsync(
@@ -237,6 +237,41 @@ public sealed class XmlTvEpgServiceTests
         Assert.Equal(EpgServiceState.Empty, service.Status.State);
         Assert.Empty(service.Sources);
         Assert.Empty(service.Channels);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_KeepsFailedSourcesLastGuideWhenAnotherSourceHasNewData()
+    {
+        const string firstXml = """
+            <tv><channel id="one"><display-name>One</display-name></channel>
+            <programme channel="one" start="20260730100000 +0000"><title>One cached</title></programme></tv>
+            """;
+        const string secondXml = """
+            <tv><channel id="two"><display-name>Two</display-name></channel>
+            <programme channel="two" start="20260730100000 +0000"><title>Two before</title></programme></tv>
+            """;
+        using var handler = new StaticXmlTvHandler(Encoding.UTF8.GetBytes(firstXml), Compress(secondXml));
+        using var client = new HttpClient(handler);
+        using var service = new XmlTvEpgService(client, displayTimeZone: TimeZoneInfo.Utc);
+        var token = TestContext.Current.CancellationToken;
+        var one = CreateChannel("One");
+        var two = CreateChannel("Two");
+        var at = new DateTimeOffset(2026, 7, 30, 10, 15, 0, TimeSpan.Zero);
+        await service.SetSourcesAsync(["first.xml", "second.xml.gz"], new Uri("https://example.invalid/"), token);
+        Assert.Equal("One cached", service.GetCurrentProgramme(one, at)?.Title);
+
+        handler.First = "<tv/>trailing garbage"u8.ToArray();
+        handler.Second = Compress(secondXml.Replace("Two before", "Two refreshed", StringComparison.Ordinal));
+
+        Assert.Equal(EpgRefreshResult.Success, await service.RefreshAsync(token));
+        Assert.NotNull(service.Status.ErrorMessage);
+        Assert.Equal("One cached", service.GetCurrentProgramme(one, at)?.Title);
+        Assert.Equal("Two refreshed", service.GetCurrentProgramme(two, at)?.Title);
+
+        // A source removed from configuration must not leak into its replacement set.
+        await service.SetSourcesAsync(["second.xml.gz"], new Uri("https://example.invalid/"), token);
+        Assert.Null(service.GetCurrentProgramme(one, at));
+        Assert.Equal("Two refreshed", service.GetCurrentProgramme(two, at)?.Title);
     }
 
     [Fact]
@@ -286,6 +321,44 @@ public sealed class XmlTvEpgServiceTests
             source.Release.TrySetResult();
             try { await refresh; } catch (OperationCanceledException) { }
         }
+    }
+
+    [Fact]
+    public async Task RefreshAsync_HttpTimeoutIncludesStalledBodyAndAllowsNextRefresh()
+    {
+        var source = new StalledDataSource();
+        using var client = new HttpClient(new StreamingXmlTvHandler(source))
+        {
+            Timeout = TimeSpan.FromSeconds(1),
+        };
+        using var service = new XmlTvEpgService(new HttpEpgDataSource(
+            client, new Uri("https://guide.example.invalid/guide.xml")));
+        var token = TestContext.Current.CancellationToken;
+        var firstRefresh = service.RefreshAsync(token);
+        try
+        {
+            await source.WaitingForBody.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            Assert.Equal(EpgRefreshResult.Failed, await firstRefresh.WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal(EpgServiceState.Failed, service.Status.State);
+            Assert.Equal(EpgRefreshResult.Success, await service.RefreshAsync(token));
+            Assert.Single(service.Channels);
+        }
+        finally
+        {
+            source.Release.TrySetResult();
+            await firstRefresh;
+        }
+    }
+
+    private sealed class StreamingXmlTvHandler(IEpgDataSource source) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken) =>
+            new(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(await source.OpenReadAsync(cancellationToken)),
+                RequestMessage = request,
+            };
     }
 
     private sealed class StalledDataSource : IEpgDataSource
@@ -341,6 +414,9 @@ public sealed class XmlTvEpgServiceTests
 
     private sealed class StaticXmlTvHandler(byte[] first, byte[] second) : HttpMessageHandler
     {
+        public byte[] First { get; set; } = first;
+        public byte[] Second { get; set; } = second;
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
@@ -349,8 +425,8 @@ public sealed class XmlTvEpgServiceTests
             byte[] content = request.RequestUri?.AbsolutePath.EndsWith(
                 "second.xml.gz",
                 StringComparison.Ordinal) == true
-                ? second
-                : first;
+                ? Second
+                : First;
             HttpResponseMessage response = new(HttpStatusCode.OK)
             {
                 Content = new ByteArrayContent(content),

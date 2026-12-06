@@ -36,11 +36,11 @@ public sealed class PlaybackVolumeIntegrationTests
         await player.SetVolumeBoostEnabledAsync(true, token);
         Assert.Equal(80, player.Current.Volume);
         await WaitForNativeAudioAsync(player, 93, muted: false, token);
-        await player.SetVolumeAsync(150, token);
-        await WaitForNativeAudioAsync(player, 114, muted: false, token);
+        await player.SetVolumeAsync(200, token);
+        await WaitForNativeAudioAsync(player, 126, muted: false, token);
 
         Assert.True((await player.PlayAsync(second, options, token)).IsSuccess);
-        await WaitForNativeAudioAsync(player, 114, muted: false, token);
+        await WaitForNativeAudioAsync(player, 126, muted: false, token);
         Assert.Equal(second.Id, player.Current.ChannelId);
         Assert.True(player.Current.IsVolumeBoostEnabled);
         await player.SetVolumeBoostEnabledAsync(false, token);

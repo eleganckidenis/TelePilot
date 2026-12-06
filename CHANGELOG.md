@@ -1,16 +1,24 @@
 # Changelog / Historia zmian
 
-## 2.1.8 — Windows, wersja robocza / development build
+## 2.1.8
 
 ### Polski
 
-- W ustawieniach odtwarzania można włączyć dodatkowe wzmocnienie do 150%. Włączenie opcji nie podnosi bieżącej głośności. Domyślny limit nadal wynosi 100%.
+- W ustawieniach odtwarzania można włączyć dodatkowe wzmocnienie do 200%. Włączenie opcji nie podnosi bieżącej głośności. Domyślny limit nadal wynosi 100%.
 - Zmiana kanału nie czeka na zakończenie poprzedniego polecenia w interfejsie. Spóźnione zdarzenia i ponowne połączenia starej transmisji nie powinny przejmować sterowania po wybraniu nowego kanału.
+- Program TV nie blokuje się na zawieszonym pobieraniu danych i zachowuje ostatni program z niedostępnego źródła. Polecenie Dzisiaj/Teraz nie zmienia wyboru po przełączeniu kanału.
+- W Menedżerze playlist zakończenie dodawania źródła nie odbiera fokusu kontrolce wybranej w trakcie zapisu.
+- Sprawdzanie FFmpeg kończy się również wtedy, gdy program nie odpowiada. Brak wybranej ścieżki audio jest zgłaszany zamiast zapisania nagrania bez dźwięku. Anulowane zadanie nie ruszy z opóźnieniem, a dwa procesy nie rozpoczną tego samego nagrania.
+- Na macOS program TV i archiwum rozróżniają kanały o tej samej nazwie. Grupa z nazwą „Wszystkie grupy” nie zastępuje widoku wszystkich grup. Polecenie Stop nie ogłasza zapisu, gdy niczego nie zapisano.
 
 ### English
 
-- Playback settings now offer optional volume boost up to 150%. Enabling it does not raise the current volume. The default limit remains 100%.
+- Playback settings now offer optional volume boost up to 200%. Enabling it does not raise the current volume. The default limit remains 100%.
 - Channel switching no longer waits for the previous command to finish in the interface. Late events and reconnects from an old stream cannot take over a newer channel selection.
+- The TV guide times out when a download stalls and retains the last guide from unavailable sources. Today/Now no longer changes the selection after a channel switch.
+- Finishing a playlist import no longer steals keyboard focus from a control selected while the import was running.
+- FFmpeg detection times out if the executable stalls. Missing selected audio tracks now report an error rather than saving a silent recording. Canceled scheduled recordings cannot start later, and two processes cannot start the same recording.
+- On macOS, the Guide and Catch-up can distinguish channels with identical names. A real “All Groups” group no longer replaces the option to show every group. Stop no longer announces a saved recording when nothing was saved.
 
 ## 2.1.7
 

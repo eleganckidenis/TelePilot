@@ -205,6 +205,51 @@ public sealed class ProgramGuideViewModelTests
     }
 
     [Fact]
+    public async Task GoToNow_DoesNotClearNewerChannelSelectionWhenTheOldLoadFinishes()
+    {
+        ChannelListItemViewModel first = new("first", "First", "Test");
+        ChannelListItemViewModel second = new("second", "Second", "Test");
+        ProgramItemViewModel upcoming = CreateProgramme("next", "Next on the second channel", isNow: false);
+        TaskCompletionSource<IReadOnlyList<ProgramItemViewModel>> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstRequests = 0;
+        using var viewModel = new ProgramGuideViewModel(
+            [first, second],
+            (id, _, _, _) => id == second.Id
+                ? Task.FromResult<IReadOnlyList<ProgramItemViewModel>>([upcoming])
+                : ++firstRequests == 1 ? Task.FromResult<IReadOnlyList<ProgramItemViewModel>>([]) : pending.Task,
+            static (_, _) => Task.CompletedTask,
+            static _ => Task.CompletedTask);
+        var goToNow = viewModel.GoToNowCommand.ExecuteAsync(null);
+
+        viewModel.SelectedChannel = second;
+        Assert.Same(upcoming, viewModel.SelectedProgram);
+        var status = viewModel.StatusMessage;
+        pending.SetResult([]);
+        await goToNow;
+
+        Assert.Same(upcoming, viewModel.SelectedProgram);
+        Assert.Equal(status, viewModel.StatusMessage);
+    }
+
+    [Fact]
+    public async Task GoToNow_ReportsLoadingFailureInsteadOfNoCurrentProgramme()
+    {
+        ChannelListItemViewModel channel = new("first", "First", "Test");
+        var requests = 0;
+        using var viewModel = new ProgramGuideViewModel(
+            [channel],
+            (_, _, _, _) => ++requests == 1
+                ? Task.FromResult<IReadOnlyList<ProgramItemViewModel>>([])
+                : Task.FromException<IReadOnlyList<ProgramItemViewModel>>(new IOException("Test guide unavailable")),
+            static (_, _) => Task.CompletedTask,
+            static _ => Task.CompletedTask);
+
+        await viewModel.GoToNowCommand.ExecuteAsync(null);
+
+        Assert.Contains("Nie udało się wczytać programu", viewModel.StatusMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task LoadCommand_StatusContainsSelectedDateAndChannelName()
     {
         ChannelListItemViewModel channel = new("channel-1", "Kanał informacyjny", "Testowe");

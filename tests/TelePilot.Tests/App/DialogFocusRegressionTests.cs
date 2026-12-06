@@ -306,7 +306,7 @@ public sealed class DialogFocusRegressionTests
             Assert.True(sort.FocusSelector());
             PressTab(window); Assert.True(boost.IsKeyboardFocusWithin);
             Assert.Equal("settings-volume-boost", AutomationProperties.GetAutomationId(boost));
-            Assert.Contains("150", AutomationProperties.GetName(boost));
+            Assert.Contains("200", AutomationProperties.GetName(boost));
             Assert.False(boost.IsChecked);
             window.KeyPress(Key.Space, RawInputModifiers.None, PhysicalKey.Space, " ");
             window.KeyRelease(Key.Space, RawInputModifiers.None, PhysicalKey.Space, " ");

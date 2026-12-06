@@ -381,6 +381,35 @@ struct OnboardingTests {
         draft.externalEPG = nil
         try controller.commitPreferences(draft)
         #expect(savedGuideChanges == ["https://example.invalid/guide", nil])
+
+        // The channel menu must preserve each identity, even with repeated
+        // channel names, and a real group must not replace the All Groups item.
+        let guideSource = try #require(controller.selectedSource)
+        let url = try #require(URL(string: "https://example.invalid/synthetic"))
+        let sameName = [Channel(id: "local-test-1", sourceID: guideSource.id, name: "News", group: "All Groups", streamURL: url),
+                        Channel(id: "local-test-2", sourceID: guideSource.id, name: "News", group: "Regional", streamURL: url),
+                        Channel(id: "local-test-3", sourceID: guideSource.id, name: "Music", group: "Regional", streamURL: url)]
+        controller.playlists[guideSource.id] = Playlist(channels: sameName)
+        let guide = GuideBrowser(owner: controller, archive: false)
+        guide.reloadChannels(select: sameName[1].id)
+        #expect(guide.channelPopup.numberOfItems == 3)
+        #expect(guide.channelPopup.item(at: 0)?.title != guide.channelPopup.item(at: 1)?.title)
+        #expect(guide.channel?.id == sameName[1].id)
+        guide.channelPopup.selectItem(at: 2)
+        #expect(guide.channel?.id == sameName[2].id)
+
+        controller.section = 0
+        controller.search.stringValue = ""
+        controller.updateGroups()
+        #expect(controller.groupPopup.numberOfItems == 3)
+        controller.groupPopup.selectItem(at: 0)
+        controller.applyFilter()
+        #expect(Set(controller.rows.map(\.id)) == Set(sameName.map(\.id)))
+        let realGroup = try #require(controller.groupPopup.itemArray.first { $0.representedObject as? String == "All Groups" })
+        controller.groupPopup.select(realGroup)
+        controller.updateGroups()
+        controller.applyFilter()
+        #expect(controller.rows.map(\.id) == [sameName[0].id])
     }
 
     @MainActor

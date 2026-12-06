@@ -141,11 +141,8 @@ public sealed class XmlTvParser
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == rootDepth)
-            {
-                break;
-            }
-
+            // Read to EOF so XmlReader rejects invalid trailing XML, rather
+            // than publishing a partial response as the new successful guide.
             if (reader.NodeType != XmlNodeType.Element || reader.Depth != rootDepth + 1)
             {
                 continue;

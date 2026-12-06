@@ -6,6 +6,45 @@ namespace TelePilot.Tests.Infrastructure;
 
 public sealed class JsonPlaylistSourceStoreTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GetAllAsync_RecoversUsableSourcesFromMalformedJsonRecords(bool nullList)
+    {
+        using var context = new StoreContext();
+        var id = Guid.NewGuid();
+        var path = context.CreateOriginalPlaylist("settings.json", nullList ? """{"sources":null}""" : $$"""
+            {"sources":[
+                null,
+                {"id":"{{Guid.NewGuid()}}","name":"Invalid timeout","kind":1,"location":"https://example.test/invalid","downloadTimeoutSeconds":1e300},
+                {"id":"{{Guid.NewGuid()}}","name":"Invalid type","kind":99,"location":"https://example.test/invalid","downloadTimeoutSeconds":30},
+                {"id":"{{id}}","name":"Preserved","kind":1,"location":"https://example.test/list.m3u","downloadTimeoutSeconds":30}
+            ]}
+            """);
+        using var settings = new JsonSettingsStore<PlaylistSourceSettings>(
+            path, () => new PlaylistSourceSettings(), NullLogger<JsonSettingsStore<PlaylistSourceSettings>>.Instance);
+        using var store = new JsonPlaylistSourceStore(settings, new PlaylistPersistencePolicy(new SensitiveDataRedactor()),
+            new ManagedPlaylistFileStore(new ManagedPlaylistFilePolicy(context.ManagedDirectory)));
+        var token = TestContext.Current.CancellationToken;
+
+        var restored = await store.GetAllAsync(token);
+        if (nullList)
+        {
+            Assert.Empty(restored);
+        }
+        else
+        {
+            Assert.Equal(new PlaylistSourceId(id), Assert.Single(restored).Id);
+            Assert.True(await store.RemoveAsync(new PlaylistSourceId(id), token));
+            Assert.Empty(await store.GetAllAsync(token));
+        }
+
+        var replacement = new PlaylistSource(PlaylistSourceId.New(), "Replacement",
+            PlaylistSourceKind.Url, "https://example.test/replacement.m3u");
+        await store.SaveAsync(replacement, token);
+        Assert.Equal(replacement.Id, Assert.Single(await store.GetAllAsync(token)).Id);
+    }
+
     [Fact]
     public async Task ImportFileAsync_PersistsManagedCopyAndKeepsDisplayNameAfterOriginalIsDeleted()
     {

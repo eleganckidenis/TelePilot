@@ -24,7 +24,7 @@ Na Windows po pobraniu aktualizacji TelePilot się zamknie. Windows może popros
 
 Starsze wersje, w tym 2.0.2, pokazują komunikat dopiero po pobraniu całego instalatora. Jeśli komunikat się nie pojawia, możesz zainstalować bieżącą wersję ze [strony pobierania](https://github.com/eleganckidenis/TelePilot/releases/latest).
 
-Na Windows w ustawieniach odtwarzania możesz zwiększyć limit głośności do 150%. Samo włączenie opcji nie podnosi głośności. Zwiększaj ją stopniowo, zwłaszcza w słuchawkach.
+Na Windows w ustawieniach odtwarzania możesz zwiększyć limit głośności do 200%. Samo włączenie opcji nie podnosi głośności. Zwiększaj ją stopniowo, zwłaszcza w słuchawkach.
 
 Buforowanie sieciowe dopasowuje się automatycznie do warunków odtwarzania. Gdy strumień się zakończy lub sześć prób ponownego połączenia nie powiedzie się, TelePilot wraca do listy kanałów.
 

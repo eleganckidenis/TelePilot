@@ -94,7 +94,7 @@ public sealed class FfmpegArgumentBuilder : IFfmpegArgumentBuilder
         {
             AudioTrackSelection.All => "0:a?",
             AudioTrackSelection.Current or AudioTrackSelection.Specific when request.AudioTrackIndex is int index =>
-                $"0:a:{index.ToString(CultureInfo.InvariantCulture)}?",
+                $"0:a:{index.ToString(CultureInfo.InvariantCulture)}",
             AudioTrackSelection.Current => "0:a:0?",
             _ => throw new ArgumentOutOfRangeException(nameof(request)),
         };
@@ -112,7 +112,8 @@ public sealed class FfmpegArgumentBuilder : IFfmpegArgumentBuilder
             throw new ArgumentException(T("Adres źródła nagrania musi być bezwzględny.", "The recording source must have an absolute address."), nameof(request));
         }
 
-        if (request.TrackSelection == AudioTrackSelection.Specific && request.AudioTrackIndex is null or < 0)
+        if (request.TrackSelection == AudioTrackSelection.Specific && request.AudioTrackIndex is null
+            || request.TrackSelection is AudioTrackSelection.Specific or AudioTrackSelection.Current && request.AudioTrackIndex is < 0)
         {
             throw new ArgumentException(T("Dla konkretnej ścieżki wymagany jest nieujemny indeks.", "A specific track requires a nonnegative index."), nameof(request));
         }

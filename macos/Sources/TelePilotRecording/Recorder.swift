@@ -193,13 +193,16 @@ public actor Recorder {
         }
         return output
     }
-    public func stop() async throws {
-        guard let task = session, !stopping else { return }
+    /// Returns true only for the caller that actually finalized a session.
+    @discardableResult
+    public func stop() async throws -> Bool {
+        guard let task = session, !stopping else { return false }
         stopping = true
         defer { if session === task { session = nil }; stopping = false; task.close() }
         task.quit()
         do { try await task.wait(timeout: 10) } catch { task.forceKill(); throw error }
         guard task.process.terminationStatus == 0 else { throw RecordingError.processFailed(task.process.terminationStatus) }
+        return true
     }
     func waitUntilFinished() async throws {
         guard let task = session else { return }
