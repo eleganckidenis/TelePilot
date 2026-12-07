@@ -34,7 +34,11 @@ public enum CatchUpError: Error, LocalizedError, Sendable {
 }
 
 public enum CatchUp {
-    private static let keys = ["catchup", "catchup-type", "catchup-source", "catchup-days", "catchup-time", "catchup-correction", "timeshift", "tvg-rec", "catchup-enable"]
+    private static let modeKeys = ["catchup", "catchup-type"]
+    private static let retentionKeys = ["catchup-days", "catchup-time", "timeshift"]
+    private static let archiveFlags = ["catchup-enable", "tvg-rec"]
+    private static let disabledValues: Set<String> = ["0", "none", "off", "disabled", "false"]
+    private static let keys = modeKeys + retentionKeys + archiveFlags + ["catchup-source", "catchup-correction"]
     private static let modes: Set<String> = ["default", "append", "shift", "timeshift", "nimble", "nimble-dvr", "fs", "flussonic", "flussonic-hls", "flussonic-ts", "flussonic-index", "flussonic-ts-forced", "xc", "xtream-codes"]
     private struct Configuration { var availability: CatchUpAvailability; var template = ""; var correction = 0.0 }
     public static func availability(channel: Channel, profile: CatchUpProfile? = nil, english: Bool = false) -> CatchUpAvailability {
@@ -58,13 +62,51 @@ public enum CatchUp {
     private static func attr(_ a: [String: String], _ key: String) -> String? {
         guard let s = a[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }; return s
     }
+    private static func declaredMode(_ a: [String: String]) -> String? {
+        (attr(a, "catchup") ?? attr(a, "catchup-type"))?.lowercased()
+    }
+    static func inheritanceMode(_ a: [String: String]) -> String? {
+        let mode = declaredMode(a) ?? (attr(a, "catchup-source") == nil ? nil : "default")
+        if let mode, disabledValues.contains(mode) { return "none" }
+        switch mode {
+        case "timeshift": return "shift"
+        case "fs", "flussonic-hls", "flussonic-ts": return "flussonic"
+        case "xtream-codes": return "xc"
+        case "nimble-dvr": return "nimble"
+        default: return mode
+        }
+    }
+    static func applyPlaylistDefaults(_ defaults: [String: String], headerMode: String?, to a: inout [String: String]) {
+        let hasMode = declaredMode(a) != nil
+        let changesMode = hasMode && inheritanceMode(a) != headerMode
+        let hasRetention = declaredRetention(a)
+        let hasArchiveFlag = archiveFlags.contains { a[$0] != nil }
+        let hasArchiveOptOut = (archiveFlags + ["timeshift"]).contains { disabledValues.contains(attr(a, $0)?.lowercased() ?? "") }
+
+        for (key, value) in defaults {
+            switch key {
+            case "catchup", "catchup-type":
+                if !hasMode { a[key] = value }
+            case "catchup-source" where changesMode:
+                continue
+            case "catchup-days", "catchup-time", "timeshift", "tvg-rec":
+                if !hasRetention && !hasArchiveOptOut && !(key == "tvg-rec" && hasArchiveFlag) && a[key] == nil {
+                    a[key] = value
+                }
+            case "catchup-enable" where hasArchiveFlag:
+                continue
+            default:
+                if a[key] == nil { a[key] = value }
+            }
+        }
+    }
     private static func disabled(_ a: [String: String]) -> Bool {
-        [attr(a,"catchup") ?? attr(a,"catchup-type"), attr(a,"catchup-enable"), attr(a,"tvg-rec"), attr(a,"timeshift")]
-            .contains { ["0", "none", "off", "disabled", "false"].contains($0?.lowercased() ?? "") }
+        [declaredMode(a), attr(a,"catchup-enable"), attr(a,"tvg-rec"), attr(a,"timeshift")]
+            .contains { disabledValues.contains($0?.lowercased() ?? "") }
     }
     private static func validDays(_ d: Double) -> Bool { d.isFinite && d > 0 && d <= 36500 }
     private static func declaredRetention(_ a: [String: String]) -> Bool {
-        ["catchup-days", "catchup-time", "timeshift"].contains { a[$0] != nil } || (a["tvg-rec"] != nil && a["tvg-rec"]?.trimmingCharacters(in: .whitespacesAndNewlines) != "1")
+        retentionKeys.contains { a[$0] != nil } || (a["tvg-rec"] != nil && a["tvg-rec"]?.trimmingCharacters(in: .whitespacesAndNewlines) != "1")
     }
     private static func retention(_ a: [String: String]) -> Double? {
         guard !disabled(a) else { return nil }
@@ -82,7 +124,7 @@ public enum CatchUp {
         if p.mode == .disabled { a["catchup"] = "none"; return a }
         guard validDays(p.days), p.hourOffset.isFinite, (-24...24).contains(p.hourOffset) else { return a }
         if p.overridePlaylist { for key in keys { a.removeValue(forKey: key) } }
-        else if disabled(a) || ((attr(a,"catchup") ?? attr(a,"catchup-type")).map { !modes.contains($0.lowercased()) } ?? false) || (declaredRetention(a) && retention(a) == nil) { return a }
+        else if disabled(a) || (declaredMode(a).map { !modes.contains($0) } ?? false) || (declaredRetention(a) && retention(a) == nil) { return a }
         let mode: String
         switch p.mode {
         case .flussonicHLS: mode = "flussonic-index"
@@ -90,7 +132,7 @@ public enum CatchUp {
         case .xtreamCodes: mode = "xc"
         default: mode = "shift"
         }
-        if p.overridePlaylist || (attr(a,"catchup") == nil && attr(a,"catchup-type") == nil && attr(a,"catchup-source") == nil) { a["catchup"] = mode }
+        if p.overridePlaylist || (declaredMode(a) == nil && attr(a,"catchup-source") == nil) { a["catchup"] = mode }
         if p.overridePlaylist || !declaredRetention(a) { a["catchup-days"] = String(p.days) }
         if p.overridePlaylist || attr(a,"catchup-correction") == nil { a["catchup-correction"] = String(p.hourOffset) }
         return a
@@ -106,7 +148,7 @@ public enum CatchUp {
         if let text = attr(a,"catchup-correction") {
             guard let d = Double(text), d.isFinite, (-24...24).contains(d) else { return failure(diagnostic("Nieprawidłowa korekta czasu archiwum.", "Invalid catch-up time offset.")) }; correction = d
         }
-        let mode = (attr(a,"catchup") ?? attr(a,"catchup-type"))?.lowercased() ?? (attr(a,"catchup-source") == nil ? "shift" : "default")
+        let mode = declaredMode(a) ?? (attr(a,"catchup-source") == nil ? "shift" : "default")
         guard modes.contains(mode) else { return failure(diagnostic("Nieobsługiwany tryb archiwum.", "Unsupported catch-up mode.")) }
         let live = channel.streamURL.absoluteString
         var template: String?

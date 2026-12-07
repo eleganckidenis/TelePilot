@@ -24,7 +24,7 @@ public sealed record ProgramItemViewModel(
             var parts = new List<string> { TimeRange, Title };
             if (IsNow)
             {
-                parts.Add("teraz");
+                parts.Add(T("teraz", "now"));
             }
 
             if (!string.IsNullOrWhiteSpace(Category))

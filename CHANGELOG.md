@@ -1,5 +1,23 @@
 # Changelog / Historia zmian
 
+## 2.1.9
+
+### Polski
+
+- Oryginalny TS zapisuje obraz i wszystkie dostępne ścieżki audio w jednym pliku. W planerze można wybrać TS lub audio, a w trybie audio wskazać konkretną ścieżkę kanału.
+- Planer zachowuje wybór ścieżki do chwili nagrania. Jeśli transmisja skończy się przed czasem albo wybrana ścieżka zniknie, na liście zaplanowanych nagrań pojawi się informacja o błędzie.
+- Odświeżanie playlisty zachowuje ostatnią działającą kopię po pustej lub błędnej odpowiedzi. Program TV zachowuje ostatnie dane od dostawcy, który chwilowo nie odpowiada.
+- Odtwarzanie HLS zachowuje osobne ścieżki audio i napisów. Przy takich transmisjach odtwarzacz może przekroczyć ustawiony limit jakości. Poprawiono też wybór kanału, filtrowanie, ulubione i nawigację klawiaturą.
+- Aktualizator pokazuje 100% po sprawdzeniu i zapisaniu paczki. Na Macu ręczne sprawdzenie aktualizacji ogłasza wynik w oknie głównym.
+
+### English
+
+- Original TS records video and all available audio tracks in a single file. Scheduled recordings offer TS or audio, with a choice of channel track in audio mode.
+- Scheduled recordings remember the selected track. The schedule list reports a failure if the stream ends early or the chosen track becomes unavailable.
+- Playlist refresh keeps the last working copy after an empty or invalid response. The guide keeps the latest data from providers that are temporarily unreachable.
+- HLS playback preserves separate audio and subtitle tracks. The player may exceed the quality limit for these streams. Channel selection, filtering, favorites and keyboard navigation also received fixes.
+- The updater shows 100% after verifying and saving the package. On Mac, manual update checks announce the result in the main window.
+
 ## 2.1.8
 
 ### Polski

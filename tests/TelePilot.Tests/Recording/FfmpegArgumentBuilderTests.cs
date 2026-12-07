@@ -83,6 +83,49 @@ public sealed class FfmpegArgumentBuilderTests
     }
 
     [Fact]
+    public void NativeTransportStreamIgnoresLegacySingleTrackPreference()
+    {
+        var request = CreateRequest(RecordingMode.StreamCopy) with
+        {
+            Container = StreamContainer.MpegTransportStream,
+            TrackSelection = AudioTrackSelection.Specific,
+            AudioTrackIndex = 3,
+        };
+
+        var command = _builder.Build("ffmpeg", request, "output.ts");
+
+        AssertContainsSequence(command.Arguments, "-map", "0:a?");
+        AssertContainsSequence(command.Arguments, "-abort_on", "empty_output");
+        Assert.DoesNotContain("0:a:3", command.Arguments);
+    }
+
+    [Fact]
+    public void SelectedAudioIdentityRejectsMissingAndAmbiguousTracks()
+    {
+        var track = new RecordingAudioTrack(2, null, "pol", "Audio description", "aac", "stereo", 48000);
+        var mainAudio = track with { StreamIndex = 1, Title = "Main audio" };
+
+        Assert.Throws<SelectedRecordingAudioTrackException>(() => FfmpegAudioProbe.Resolve(track, [mainAudio]));
+        Assert.Throws<SelectedRecordingAudioTrackException>(() => FfmpegAudioProbe.Resolve(track, [track, track with { StreamIndex = 3 }]));
+        var reordered = track with { StreamIndex = 1 };
+        Assert.Equal(reordered, FfmpegAudioProbe.Resolve(track, [reordered, mainAudio with { StreamIndex = 2 }]));
+    }
+
+    [Fact]
+    public void IndistinguishableTracksKeepAnExplicitPositionOnlyWhileTheWholeSetMatches()
+    {
+        var firstTrack = new RecordingAudioTrack(1, null, null, null, "aac", "stereo", 48000, 0);
+        var secondTrack = firstTrack with { StreamIndex = 2, AudioOrdinal = 1 };
+        var selected = FfmpegAudioProbe.CaptureSelection(secondTrack, [firstTrack, secondTrack]);
+
+        Assert.Equal([1, 2], selected.IndistinguishableStreamIndices);
+        Assert.Equal(secondTrack, FfmpegAudioProbe.Resolve(selected, [secondTrack, firstTrack]));
+        Assert.Throws<SelectedRecordingAudioTrackException>(() => FfmpegAudioProbe.Resolve(selected, [secondTrack]));
+        Assert.Throws<SelectedRecordingAudioTrackException>(() => FfmpegAudioProbe.Resolve(selected,
+            [firstTrack with { StreamIndex = 0 }, secondTrack]));
+    }
+
+    [Fact]
     public void InvalidLossyBitrate_IsRejected()
     {
         var request = CreateRequest(RecordingMode.AudioOnly) with { LossyBitrateKbps = 900 };

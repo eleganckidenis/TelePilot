@@ -33,7 +33,7 @@ public sealed class ManagedPlaylistRelativeResolutionTests
         try
         {
             var settingsStore = new MemorySettingsStore();
-            var managedFiles = new ManagedPlaylistFileStore(new ManagedPlaylistFilePolicy(managedDirectory));
+            var managedFiles = new ManagedPlaylistFileStore(new ManagedPlaylistFilePolicy(managedDirectory), new M3uPlaylistParser());
             using var sourceStore = new JsonPlaylistSourceStore(
                 settingsStore,
                 new PlaylistPersistencePolicy(new SensitiveDataRedactor()),

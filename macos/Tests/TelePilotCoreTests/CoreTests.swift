@@ -41,6 +41,48 @@ struct CoreTests {
         #expect(plain.channels.first?.name == "Kanał 1")
         #expect(!plain.warnings.isEmpty)
     }
+    @Test(arguments: ["<!DOCTYPE HTML>", "<html lang=\"en\">", "<?xml version=\"1.0\"?>"])
+    func markupDocumentIsNotTreatedAsHeaderlessPlaylist(_ openingLine: String) throws {
+        let text = "\n\(openingLine)\nAccount login\n</html>"
+        let playlist = try M3UParser.parse(Data(text.utf8), sourceID: source, baseURL: base)
+
+        #expect(playlist.channels.isEmpty)
+        #expect(playlist.warnings.count == 1)
+        #expect(try M3UParser.parse(Data("stream.ts".utf8), sourceID: source, baseURL: base).channels.count == 1)
+    }
+    @Test(arguments: ["file:///local/guide.xml", "FILE://storage.example.invalid/share/guide.xml",
+                      #"C:\fixtures\guide.xml"#, #"\\storage.example.invalid\share\guide.xml"#,
+                      "smb://storage.example.invalid/share/guide.xml"])
+    func webPlaylistSkipsLocalGuideAndChannelLocations(_ location: String) throws {
+        let text = """
+        #EXTM3U x-tvg-url="\(location);/guide.xml" url-tvg="//guide.example.invalid/epg.xml"
+        #EXTINF:-1,Local file
+        \(location)
+        #EXTINF:-1,Network stream
+        rtsp://media.example.invalid/live
+        """
+        let playlist = try M3UParser.parse(Data(text.utf8), sourceID: source, baseURL: base)
+
+        #expect(playlist.epgURLs.map(\.absoluteString) == ["https://example.invalid/guide.xml", "https://guide.example.invalid/epg.xml"])
+        #expect(playlist.channels.map(\.streamURL.absoluteString) == ["rtsp://media.example.invalid/live"])
+        #expect(playlist.warnings.count == 2)
+        #expect(!playlist.warnings.joined().contains(location))
+    }
+    @Test func localPlaylistRetainsLocalGuideAndStreams() throws {
+        let text = """
+        #EXTM3U x-tvg-url="file:///fixtures/guide.xml;guide.xml"
+        #EXTINF:-1,Relative stream
+        stream.ts
+        #EXTINF:-1,Absolute stream
+        /fixtures/stream.ts
+        """
+        let local = URL(fileURLWithPath: "/playlists/main.m3u")
+        let playlist = try M3UParser.parse(Data(text.utf8), sourceID: source, baseURL: local)
+
+        #expect(playlist.epgURLs.map(\.absoluteString) == ["file:///fixtures/guide.xml", "file:///playlists/guide.xml"])
+        #expect(playlist.channels.map(\.streamURL.absoluteString) == ["file:///playlists/stream.ts", "file:///fixtures/stream.ts"])
+        #expect(playlist.warnings.isEmpty)
+    }
     @Test func largePlaylistPreservesOrderGroupsAndDuplicateIDs() throws {
         let count = 20_000
         let text = "#extm3u catchup-timezone='UTC'\r\n" +
@@ -138,6 +180,45 @@ struct CoreTests {
         let added = try await repository.addFile(original)
         try await repository.remove(added.id)
         #expect(FileManager.default.fileExists(atPath: original.path))
+    }
+    @Test func favoriteVariantsSurviveReorderTokenRotationAndTemporaryAmbiguity() throws {
+        func variant(_ slot: String, _ group: String, token: String = "new") -> Channel {
+            Channel(id: slot, sourceID: source, name: "TV", group: group, tvgID: "one",
+                streamURL: URL(string: "https://example.invalid/live?token=\(token)")!)
+        }
+        let old = [variant("a", "East", token: "old"), variant("b", "West")]
+        let current = [variant("a", "West"), variant("b", "East")]
+        let moved = FavoriteReconciliation.reconcile(["a", "other"], source: source, previous: old, current: current)
+        #expect(moved == ["b", "other"])
+        #expect(FavoriteReconciliation.reconcile(["a", "b"], source: source, previous: old, current: current) == ["a", "b"])
+        let ambiguous = [variant("a", "East"), variant("b", "East")]
+        let unresolved = FavoriteReconciliation.reconcile(["a"], source: source, previous: old, current: ambiguous)
+        #expect(unresolved.count == 1 && unresolved.isDisjoint(with: ["a", "b"]))
+        #expect(FavoriteReconciliation.reconcile(unresolved, source: source, previous: ambiguous, current: current) == ["b"])
+        let both = FavoriteReconciliation.reconcile(["a", "b"], source: source, previous: ambiguous, current: ambiguous)
+        #expect(both.count == 2 && both.isDisjoint(with: ["a", "b"]))
+        #expect(FavoriteReconciliation.reconcile(["a", "b"], source: source, previous: ambiguous, current: current) == both)
+        #expect(FavoriteReconciliation.reconcile(both, source: source, previous: ambiguous, current: current) == both)
+    }
+    @Test func emptyImportAndTruncatedRefreshNeverReplaceAWorkingCopy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let key = Data(repeating: 8, count: 32)
+        let repo = try PlaylistRepository(directory: root, keyData: key)
+        let original = root.appendingPathComponent("original.m3u")
+        try Data().write(to: original)
+        await #expect(throws: TelePilotError.invalidPlaylist) { try await repo.addFile(original) }
+        #expect(await repo.sources().isEmpty)
+        try Data("streams/one.ts\n".utf8).write(to: original)
+        let source = try await repo.addFile(original)
+        for text in ["", "#EXTM3U\n", "#EXTM3U\n#EXTINF:-1,No stream\n"] {
+            try Data(text.utf8).write(to: original)
+            await #expect(throws: TelePilotError.invalidPlaylist) { try await repo.load(source) }
+        }
+        try FileManager.default.removeItem(at: original)
+        let restored = try PlaylistRepository(directory: root, keyData: key)
+        let cached = try await restored.loadCached(source)
+        #expect(cached.channels.map(\.streamURL) == [root.appendingPathComponent("streams/one.ts")])
     }
     @Test func cachedLoadIgnoresChangedOriginalUntilRefresh() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -267,6 +348,47 @@ struct CoreTests {
         #expect(playlist.channels[0].attributes["catchup-days"] == "3")
         #expect(playlist.channels[0].attributes["catchup-source"] == "?utc={utc}")
         #expect(playlist.channels[1].attributes["catchup"] == "off")
+    }
+    @Test func catchupChannelAliasesOverrideHeaderDefaults() throws {
+        let text = """
+        #EXTM3U catchup="append" catchup-source="?utc={utc}" catchup-days="5" catchup-time="604800" timeshift="7" tvg-rec="7"
+        #EXTINF:-1 catchup-type="0",Disabled mode
+        https://example.invalid/disabled
+        #EXTINF:-1 catchup-type="shift",Changed mode
+        https://example.invalid/shift
+        #EXTINF:-1 catchup-type=" ",Blank mode
+        https://example.invalid/inherited
+        #EXTINF:-1 catchup-type="APPEND" catchup-time="43200",Different window
+        https://example.invalid/short
+        #EXTINF:-1 tvg-rec="1",Archive capability
+        https://example.invalid/flag
+        #EXTINF:-1 catchup-enable="off",Disabled flag
+        https://example.invalid/off
+        """
+        let playlist = try M3UParser.parse(Data(text.utf8), sourceID: source, baseURL: base)
+        let byName = Dictionary(uniqueKeysWithValues: playlist.channels.map { ($0.name, $0) })
+        let disabled = try #require(byName["Disabled mode"])
+        let shifted = try #require(byName["Changed mode"])
+        let blank = try #require(byName["Blank mode"])
+        let short = try #require(byName["Different window"])
+        let flag = try #require(byName["Archive capability"])
+        let off = try #require(byName["Disabled flag"])
+
+        #expect(disabled.attributes["catchup"] == nil)
+        #expect(disabled.attributes["catchup-source"] == nil)
+        #expect(!CatchUp.availability(channel: disabled).supported)
+        #expect(shifted.attributes["catchup-source"] == nil)
+        #expect(CatchUp.availability(channel: shifted).supported)
+        #expect(CatchUp.availability(channel: blank).days == 5)
+        #expect(short.attributes["catchup-days"] == nil)
+        #expect(short.attributes["timeshift"] == nil)
+        #expect(short.attributes["tvg-rec"] == nil)
+        #expect(short.attributes["catchup-source"] == "?utc={utc}")
+        #expect(CatchUp.availability(channel: short).days == 0.5)
+        #expect(CatchUp.availability(channel: flag).days == 5)
+        #expect(off.attributes["catchup-days"] == nil)
+        #expect(off.attributes["catchup-time"] == nil)
+        #expect(!CatchUp.availability(channel: off).supported)
     }
     private func compress(_ data: Data) throws -> Data {
         var stream = z_stream()

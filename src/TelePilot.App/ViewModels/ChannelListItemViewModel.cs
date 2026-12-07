@@ -84,7 +84,7 @@ public sealed class ChannelListItemViewModel : ObservableObject
 
         if (IsFavorite)
         {
-            yield return "ulubiony";
+            yield return T("ulubiony", "favorite");
         }
 
         yield return T($"grupa: {Group}", $"group: {Group}");

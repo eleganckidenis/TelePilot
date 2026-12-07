@@ -1,8 +1,16 @@
 using System.Xml.Linq;
 using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Avalonia.Automation;
+using Avalonia.Controls;
+using Avalonia.Headless.XUnit;
+using Avalonia.Threading;
+using TelePilot.App.Controls;
 using TelePilot.App.Models;
 using TelePilot.App.Services;
 using TelePilot.App.ViewModels;
+using TelePilot.App.Views;
 using TelePilot.Recording;
 using Microsoft.Extensions.Logging.Abstractions;
 using TelePilot.Infrastructure;
@@ -124,6 +132,38 @@ public sealed class ScheduleRecordingTests
         path, static () => new(), NullLogger<JsonSettingsStore<ScheduledRecordingSettings>>.Instance));
 
     [Fact]
+    public async Task ScheduleStore_LoadsLegacyPendingAudioAndClearsCredentialsOnlyForTerminalRows()
+    {
+        var directory = Directory.CreateTempSubdirectory("telepilot-schedule-legacy-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "schedule.json");
+            var token = TestContext.Current.CancellationToken;
+            var oldAudio = CreateEntry() with { Mode = RecordingMode.AudioOnly };
+            var oldCompleted = CreateEntry() with { Status = ScheduledRecordingStatus.Completed };
+            var json = JsonSerializer.SerializeToNode(
+                new ScheduledRecordingSettings { Recordings = [oldAudio, oldCompleted] },
+                JsonSerializerOptions.Web)!.AsObject();
+            foreach (var row in json["recordings"]!.AsArray())
+                Assert.True(row!.AsObject().Remove("protectedSelectedAudioTrack"));
+            await File.WriteAllTextAsync(path, json.ToJsonString(), token);
+            using var store = CreateStore(path);
+
+            Assert.Equal(oldAudio, await store.GetAsync(oldAudio.Id, token));
+            Assert.Equal(string.Empty, (await store.GetAsync(oldCompleted.Id, token))?.ProtectedStreamUrl);
+            var canceled = await store.TryTransitionAsync(oldAudio.Id, ScheduledRecordingStatus.Scheduled,
+                ScheduledRecordingStatus.Cancelled, cancellationToken: token);
+            Assert.NotNull(canceled);
+            Assert.Empty(canceled.ProtectedStreamUrl);
+            Assert.Null(canceled.ProtectedSelectedAudioTrack);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public void ViewModel_RejectsEndBeforeStart()
     {
         var channel = new ChannelListItemViewModel(Guid.NewGuid().ToString("D"), "TTV", "Ogólne");
@@ -138,9 +178,109 @@ public sealed class ScheduleRecordingTests
     }
 
     [Fact]
+    public async Task ViewModel_ChannelSwitchCancelsAndDiscardsStaleAudioDiscoveryAndProgramme()
+    {
+        var firstChannel = new ChannelListItemViewModel("first", "First", "Public fixtures");
+        var secondChannel = new ChannelListItemViewModel("second", "Second", "Public fixtures");
+        var firstTrack = new RecordingAudioTrack(1, 257, "eng", null, "aac");
+        var secondTrack = new RecordingAudioTrack(2, 258, "pol", null, "aac");
+        var firstTracks = new TaskCompletionSource<IReadOnlyList<RecordingAudioTrack>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondTracks = new TaskCompletionSource<IReadOnlyList<RecordingAudioTrack>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken firstToken = default;
+        var start = DateTimeOffset.Now.AddDays(1);
+        var model = new ScheduleRecordingViewModel([firstChannel, secondChannel], firstChannel.Id, start, start.AddHours(2),
+            "First channel programme", (id, token) =>
+            {
+                if (id == firstChannel.Id)
+                {
+                    firstToken = token;
+                    return firstTracks.Task;
+                }
+                return secondTracks.Task;
+            });
+        RecordingScheduleRequest? result = null;
+        model.CloseRequested += (_, request) => result = request;
+        Assert.False(model.IsAudioOnly);
+
+        model.SelectedMode = model.Modes[1];
+        var obsoleteLoad = model.AudioTrackDiscovery;
+        model.SelectedChannel = secondChannel;
+        Assert.True(firstToken.IsCancellationRequested);
+        Assert.Null(model.ProgrammeTitle);
+        Assert.NotEqual(start.Date, model.StartDate);
+        secondTracks.SetResult([secondTrack]);
+        await model.AudioTrackDiscovery.WaitAsync(TestContext.Current.CancellationToken);
+        firstTracks.SetResult([firstTrack]);
+        await obsoleteLoad.WaitAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(secondTrack, Assert.Single(model.AudioTracks).Track);
+        model.SaveCommand.Execute(null);
+        Assert.NotNull(result);
+        Assert.Equal(secondChannel.Id, result.ChannelId);
+        Assert.Equal(secondTrack, result.SelectedAudioTrack);
+
+        model.SelectedMode = model.Modes[0];
+        Assert.False(model.IsAudioOnly);
+        Assert.Empty(model.AudioTracks);
+        model.SaveCommand.Execute(null);
+        Assert.NotNull(result);
+        Assert.Null(result.SelectedAudioTrack);
+    }
+
+    [Fact]
+    public void Guide_EndInThePastOrTooCloseDoesNotBecomeASeparateHour()
+    {
+        var now = new DateTimeOffset(2026, 12, 7, 9, 0, 30, TimeSpan.Zero);
+        var programme = new ProgramItemViewModel("test", now.AddHours(-1), now.AddSeconds(-1), "Synthetic programme", "",
+            null, null, null, false);
+
+        Assert.False(ScheduleRecordingViewModel.TryGetScheduleTimes(now, programme, out _, out _));
+        Assert.False(ScheduleRecordingViewModel.TryGetScheduleTimes(now, programme with { End = now.AddMinutes(2) }, out _, out _));
+        Assert.True(ScheduleRecordingViewModel.TryGetScheduleTimes(now, programme with { End = null }, out var start, out var end));
+        Assert.Equal(TimeSpan.FromHours(1), end - start);
+    }
+
+    [AvaloniaFact]
+    public void ScheduleWindow_AudioTrackParticipatesInTheKeyboardCycleOnlyForAudioMode()
+    {
+        var channel = new ChannelListItemViewModel("first", "First", "Public fixtures");
+        var start = DateTimeOffset.Now.AddHours(1);
+        var model = new ScheduleRecordingViewModel([channel], channel.Id, start, start.AddHours(1),
+            discoverAudioTracks: (_, _) => Task.FromResult<IReadOnlyList<RecordingAudioTrack>>([new(1, 257, "eng", null, "aac")]));
+        var window = new ScheduleRecordingWindow { DataContext = model };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            var modePicker = Assert.IsType<AccessibleComboBox>(window.FindControl<AccessibleComboBox>("ModePicker"));
+            var audioPicker = Assert.IsType<AccessibleComboBox>(window.FindControl<AccessibleComboBox>("AudioTrackPicker"));
+            var cancel = Assert.IsType<Button>(window.FindControl<Button>("CancelButton"));
+            Assert.False(audioPicker.IsEffectivelyVisible);
+            Assert.Same(cancel, modePicker.NextTabTarget);
+
+            model.SelectedMode = model.Modes[1];
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.True(audioPicker.IsEffectivelyVisible);
+            Assert.True(audioPicker.IsEnabled);
+            Assert.False(string.IsNullOrWhiteSpace(AutomationProperties.GetName(audioPicker)));
+            Assert.Same(audioPicker, modePicker.NextTabTarget);
+            Assert.Same(modePicker, audioPicker.PreviousTabTarget);
+            Assert.Same(cancel, audioPicker.NextTabTarget);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [Fact]
     public void TaskXml_UsesOneTimeTriggerLeastPrivilegeAndHeadlessRecordingId()
     {
-        var entry = CreateEntry();
+        var entry = CreateEntry() with
+        {
+            Start = new DateTimeOffset(2027, 10, 31, 2, 15, 0, TimeSpan.FromHours(2)),
+            End = new DateTimeOffset(2027, 10, 31, 2, 45, 0, TimeSpan.FromHours(1)),
+        };
         var executable = Path.Combine("C:\\Program Files", "TelePilot", "TelePilot.exe");
 
         XDocument document = WindowsRecordingTaskScheduler.BuildTaskDocument(entry, executable, wakeComputer: true);
@@ -152,10 +292,10 @@ public sealed class ScheduleRecordingTests
         Assert.Equal(executable, document.Descendants(ns + "Command").Single().Value);
         Assert.Equal($"--run-scheduled-recording {entry.Id:D}", document.Descendants(ns + "Arguments").Single().Value);
         Assert.Equal(
-            entry.Start.ToLocalTime().ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture),
+            "2027-10-31T00:15:00Z",
             document.Descendants(ns + "StartBoundary").Single().Value);
         Assert.Equal(
-            entry.End.AddMinutes(30).ToLocalTime().ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture),
+            "2027-10-31T02:15:00Z",
             document.Descendants(ns + "EndBoundary").Single().Value);
         Assert.Equal("PT1H", document.Descendants(ns + "DeleteExpiredTaskAfter").Single().Value);
     }

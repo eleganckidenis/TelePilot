@@ -40,9 +40,9 @@
         automation:AutomationProperties.AutomationId="scheduled-recordings-status" />
     <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
       <Button
-          Content="{x:Static loc:ViewText.CancelSelectedTask}"
+          Content="{Binding SelectedActionLabel}"
           Command="{Binding CancelSelectedCommand}"
-          automation:AutomationProperties.Name="{x:Static loc:ViewText.CancelSelectedScheduledRecording}"
+          automation:AutomationProperties.Name="{Binding SelectedActionLabel}"
           automation:AutomationProperties.AutomationId="scheduled-recording-cancel" />
       <Button
           x:Name="CloseButton"

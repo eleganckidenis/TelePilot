@@ -1,3 +1,4 @@
+using TelePilot.Core.Contracts;
 using TelePilot.Core.Models;
 using static TelePilot.Core.Localization.Localizer;
 
@@ -7,10 +8,12 @@ public sealed class ManagedPlaylistFileStore
 {
     private const int CopyBufferSize = 81_920;
     private readonly ManagedPlaylistFilePolicy policy;
+    private readonly IM3uPlaylistParser parser;
 
-    public ManagedPlaylistFileStore(ManagedPlaylistFilePolicy policy)
+    public ManagedPlaylistFileStore(ManagedPlaylistFilePolicy policy, IM3uPlaylistParser parser)
     {
         this.policy = policy ?? throw new ArgumentNullException(nameof(policy));
+        this.parser = parser ?? throw new ArgumentNullException(nameof(parser));
     }
 
     public bool Owns(PlaylistSourceId sourceId, string path) => policy.Owns(sourceId, path);
@@ -57,7 +60,7 @@ public sealed class ManagedPlaylistFileStore
             await using (var output = new FileStream(
                 temporaryPath,
                 FileMode.CreateNew,
-                FileAccess.Write,
+                FileAccess.ReadWrite,
                 FileShare.None,
                 CopyBufferSize,
                 FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough))
@@ -65,10 +68,12 @@ public sealed class ManagedPlaylistFileStore
                 temporaryFileCreated = true;
                 await CopyLimitedAsync(input, output, policy.MaximumFileBytes, cancellationToken)
                     .ConfigureAwait(false);
+                await ValidateCopyAsync(output, sourceId, sourcePath, cancellationToken).ConfigureAwait(false);
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
                 output.Flush(flushToDisk: true);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 File.Move(temporaryPath, destinationPath, overwrite: false);
@@ -155,7 +160,7 @@ public sealed class ManagedPlaylistFileStore
             await using (var output = new FileStream(
                 temporaryPath,
                 FileMode.CreateNew,
-                FileAccess.Write,
+                FileAccess.ReadWrite,
                 FileShare.None,
                 CopyBufferSize,
                 FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.WriteThrough))
@@ -163,10 +168,12 @@ public sealed class ManagedPlaylistFileStore
                 temporaryFileCreated = true;
                 await CopyLimitedAsync(input, output, policy.MaximumFileBytes, cancellationToken)
                     .ConfigureAwait(false);
+                await ValidateCopyAsync(output, file.SourceId, sourcePath, cancellationToken).ConfigureAwait(false);
                 await output.FlushAsync(cancellationToken).ConfigureAwait(false);
                 output.Flush(flushToDisk: true);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(temporaryPath, destinationPath, overwrite: true);
             return true;
         }
@@ -295,6 +302,28 @@ public sealed class ManagedPlaylistFileStore
             throw new ManagedPlaylistFileException(
                 T("Nie udało się odczytać wybranego pliku playlisty.", "Could not read the selected playlist file."),
                 exception);
+        }
+    }
+
+    private async Task ValidateCopyAsync(
+        FileStream staged, PlaylistSourceId sourceId, string originalPath, CancellationToken cancellationToken)
+    {
+        // Parse exactly the bounded bytes that will be committed, using the original
+        // location for relative streams. Keep the old copy intact until validation ends.
+        if (staged.Length > int.MaxValue)
+        {
+            throw TooLarge();
+        }
+
+        staged.Position = 0;
+        var content = new byte[(int)staged.Length];
+        await staged.ReadExactlyAsync(content, cancellationToken).ConfigureAwait(false);
+        var context = new PlaylistParseContext(sourceId, new Uri(originalPath, UriKind.Absolute));
+        var usable = await Task.Run(() => parser.Parse(content, context, cancellationToken).Channels.Count > 0,
+            cancellationToken).ConfigureAwait(false);
+        if (!usable)
+        {
+            throw new ManagedPlaylistFileException(T("Playlista nie zawiera żadnych kanałów.", "The playlist contains no channels."));
         }
     }
 

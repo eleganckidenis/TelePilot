@@ -114,6 +114,59 @@ public sealed class ProgramGuideViewModelTests
     }
 
     [Fact]
+    public async Task SubmittingANewDayPreventsSchedulingStaleProgramsEvenWhenLoadingFails()
+    {
+        var previous = CreateProgramme("old", "Previous day", isNow: false);
+        var pending = new TaskCompletionSource<IReadOnlyList<ProgramItemViewModel>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = 0;
+        var schedules = 0;
+        using var model = new ProgramGuideViewModel(
+            [new("first", "First", "Test")],
+            (_, _, _, _) => ++requests == 1 ? Task.FromResult<IReadOnlyList<ProgramItemViewModel>>([previous]) : pending.Task,
+            static (_, _) => Task.CompletedTask,
+            static _ => Task.CompletedTask,
+            scheduleRecording: (_, _) => { schedules++; return Task.CompletedTask; });
+        Assert.Same(previous, model.SelectedProgram);
+        var load = model.NextDayCommand.ExecuteAsync(null);
+        Assert.Empty(model.Programs);
+        Assert.False(model.ScheduleProgrammeCommand.CanExecute(null));
+        await model.ScheduleProgrammeCommand.ExecuteAsync(null);
+        pending.SetException(new IOException("Synthetic guide error"));
+        await load;
+        Assert.Null(model.SelectedProgram);
+        await model.ScheduleProgrammeCommand.ExecuteAsync(null);
+        Assert.Equal(0, schedules);
+    }
+
+    [Fact]
+    public async Task GoToNowClearsSearchAndRecoversFromMissingDate()
+    {
+        var current = CreateProgramme("current", "News", isNow: true);
+        using var model = new ProgramGuideViewModel(
+            [new("first", "First", "Test")],
+            (_, _, query, _) => Task.FromResult<IReadOnlyList<ProgramItemViewModel>>(query is null ? [current] : []),
+            static (_, _) => Task.CompletedTask,
+            static _ => Task.CompletedTask);
+        model.SearchText = "Unrelated title";
+        await model.LoadCommand.ExecuteAsync(null);
+        Assert.Empty(model.Programs);
+        model.SelectedDate = null;
+        Assert.True(model.GoToNowCommand.CanExecute(null));
+        await model.GoToNowCommand.ExecuteAsync(null);
+        Assert.Empty(model.SearchText);
+        Assert.Same(current, model.SelectedProgram);
+
+        model.SelectedDate = DateTime.MaxValue.Date;
+        Assert.False(model.NextDayCommand.CanExecute(null));
+        await model.NextDayCommand.ExecuteAsync(null);
+        Assert.Equal(DateTime.MaxValue.Date, model.SelectedDate);
+        model.SelectedDate = DateTime.MinValue;
+        Assert.False(model.PreviousDayCommand.CanExecute(null));
+        await model.PreviousDayCommand.ExecuteAsync(null);
+        Assert.Equal(DateTime.MinValue, model.SelectedDate);
+    }
+
+    [Fact]
     public async Task SelectedDate_DoesNotLoadUntilLoadCommandAndPassesDateOnlyOnce()
     {
         ChannelListItemViewModel channel = new("channel-1", "Kanał testowy", "Testowe");

@@ -39,6 +39,12 @@ public sealed class ScheduledRecordingStore : IScheduledRecordingStore, IDisposa
         {
             using var fileLock = await AcquireFileLockAsync(cancellationToken).ConfigureAwait(false);
             var settings = await store.LoadAsync(cancellationToken).ConfigureAwait(false);
+            if (settings.Recordings.Any(static entry => IsTerminal(entry.Status)
+                && (!string.IsNullOrEmpty(entry.ProtectedStreamUrl) || entry.ProtectedSelectedAudioTrack is not null)))
+            {
+                settings = new ScheduledRecordingSettings { Recordings = settings.Recordings.Select(ClearTerminalData).ToList() };
+                await store.SaveAsync(settings, cancellationToken).ConfigureAwait(false);
+            }
             return settings.Recordings
                 .OrderBy(static entry => entry.Start)
                 .ToArray();
@@ -119,7 +125,7 @@ public sealed class ScheduledRecordingStore : IScheduledRecordingStore, IDisposa
             if (index < 0)
                 return null;
 
-            var updated = settings.Recordings[index] with { Status = targetStatus, LastError = lastError };
+            var updated = ClearTerminalData(settings.Recordings[index] with { Status = targetStatus, LastError = lastError });
             // The read, status check, and write are one cross-process operation.
             var recordings = settings.Recordings.ToList();
             recordings[index] = updated;
@@ -132,6 +138,13 @@ public sealed class ScheduledRecordingStore : IScheduledRecordingStore, IDisposa
             gate.Release();
         }
     }
+
+    private static bool IsTerminal(ScheduledRecordingStatus status) =>
+        status is ScheduledRecordingStatus.Cancelled or ScheduledRecordingStatus.Completed or ScheduledRecordingStatus.Failed;
+
+    private static ScheduledRecordingEntry ClearTerminalData(ScheduledRecordingEntry entry) => IsTerminal(entry.Status)
+        ? entry with { ProtectedStreamUrl = string.Empty, ProtectedSelectedAudioTrack = null }
+        : entry;
 
     public void Dispose()
     {

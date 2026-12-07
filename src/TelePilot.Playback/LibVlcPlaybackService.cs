@@ -819,7 +819,7 @@ public sealed partial class LibVlcPlaybackService : IPlaybackService, ILibVlcMed
                     ? detail.Description
                     : !string.IsNullOrWhiteSpace(description.Name)
                         ? description.Name
-                        : kind == MediaTrackKind.Audio ? T("Ścieżka dźwiękowa", "Audio track") : "Napisy";
+                        : kind == MediaTrackKind.Audio ? T("Ścieżka dźwiękowa", "Audio track") : T("Napisy", "Subtitles");
                 return new CoreMediaTrack(description.Id, kind, name, detail.Language, description.Id == selectedId);
             })
             .ToArray();

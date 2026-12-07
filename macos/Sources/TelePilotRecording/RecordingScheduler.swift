@@ -2,14 +2,23 @@ import Foundation
 import Security
 import Darwin
 
+public enum ScheduledRecordingFailure: String, Codable, Sendable, Error {
+    case expired, endedEarly, recording, cleanup, audioTrackUnavailable
+}
+
 public struct ScheduledRecording: Codable, Identifiable, Sendable {
     public let id: UUID
     public let channelName: String
     public let start: Date
     public let end: Date
     public let mode: RecordingMode
-    public init(id: UUID = UUID(), channelName: String, start: Date, end: Date, mode: RecordingMode = .video) {
+    // Only the display number is public. The original selector stays in the Keychain.
+    public let audioTrackNumber: Int?
+    public let failure: ScheduledRecordingFailure?
+    public init(id: UUID = UUID(), channelName: String, start: Date, end: Date, mode: RecordingMode = .video,
+                audioTrackNumber: Int? = nil, failure: ScheduledRecordingFailure? = nil) {
         self.id = id; self.channelName = channelName; self.start = start; self.end = end; self.mode = mode
+        self.audioTrackNumber = audioTrackNumber; self.failure = failure
     }
 }
 
@@ -96,18 +105,23 @@ public actor RecordingScheduler {
     public func list() throws -> [ScheduledRecording] {
         try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" && UUID(uuidString: $0.deletingPathExtension().lastPathComponent) != nil }
-            .map { try JSONDecoder().decode(ScheduledRecording.self, from: Data(contentsOf: $0)) }
+            .compactMap { url -> ScheduledRecording? in
+                // One damaged or concurrently removed job must not hide the other jobs.
+                guard let item = try? JSONDecoder().decode(ScheduledRecording.self, from: Data(contentsOf: url)),
+                      item.id == UUID(uuidString: url.deletingPathExtension().lastPathComponent) else { return nil }
+                return item
+            }
             .sorted { $0.start < $1.start }
     }
     static func launchAgentData(_ recording: ScheduledRecording, executableURL: URL) throws -> Data {
-        let components = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: recording.start)
+        let components = Calendar(identifier: .gregorian).dateComponents([.month, .day, .hour, .minute], from: recording.start)
         let plist: [String: Any] = [
             "Label": SystemLaunchAgentControl.label(recording.id),
             "ProgramArguments": [executableURL.path, "--record", recording.id.uuidString],
             "StartCalendarInterval": ["Month": components.month!, "Day": components.day!, "Hour": components.hour!, "Minute": components.minute!],
-            // launchd has minute precision. Bootstrap in the target minute must run
-            // immediately, otherwise that calendar occurrence has already passed.
-            "RunAtLoad": Calendar.current.isDate(recording.start, equalTo: Date(), toGranularity: .minute),
+            // Bootstrap can cross a minute boundary. A near-term runner waits for
+            // the exact start and keeps its exclusive claim across both triggers.
+            "RunAtLoad": recording.start.timeIntervalSinceNow <= 60,
             "KeepAlive": false, "ProcessType": "Background",
             "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"
         ]
@@ -116,12 +130,12 @@ public actor RecordingScheduler {
     public func schedule(_ request: RecordingRequest, start: Date, end: Date, ffmpegPath: String? = nil) async throws -> ScheduledRecording {
         try request.validate()
         guard start.timeIntervalSince1970.isFinite, end.timeIntervalSince1970.isFinite, start > Date(), end > start else { throw RecordingError.invalidSchedule }
-        let item = ScheduledRecording(channelName: request.channelName, start: start, end: end, mode: request.mode)
+        let item = ScheduledRecording(channelName: request.channelName, start: start, end: end, mode: request.mode,
+                                      audioTrackNumber: request.audioTrack.map { $0.ordinal + 1 })
         busy.insert(item.id); defer { busy.remove(item.id) }
         try secrets.save(JSONEncoder().encode(Payload(request: request, ffmpegPath: ffmpegPath)), id: item.id)
         do {
-            try JSONEncoder().encode(item).write(to: metadataURL(item.id), options: [.atomic, .completeFileProtectionUnlessOpen])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: metadataURL(item.id).path)
+            try persist(item)
             try FileManager.default.createDirectory(at: agentsDirectory, withIntermediateDirectories: true)
             try Self.launchAgentData(item, executableURL: executableURL).write(to: plistURL(item.id), options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: plistURL(item.id).path)
@@ -138,57 +152,120 @@ public actor RecordingScheduler {
         if let recorder = running[id] { _ = try? await recorder.stop(); running[id] = nil }
         try await remove(id)
     }
-    private func remove(_ id: UUID) async throws {
-        // Remove persisted state before bootout, which can terminate a headless job's own process.
-        var firstError: (any Error)?
-        do { try secrets.delete(id: id) } catch { firstError = error }
-        // Retain metadata when Keychain is locked so cancellation can be retried.
-        let files = firstError == nil ? [metadataURL(id), plistURL(id)] : [plistURL(id)]
-        for url in files {
-            do { if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) } }
-            catch { if firstError == nil { firstError = error } }
-        }
-        do { try await control.unregister(id: id) } catch { if firstError == nil { firstError = error } }
-        if let firstError { throw firstError }
+    private func persist(_ item: ScheduledRecording) throws {
+        let url = metadataURL(item.id)
+        try JSONEncoder().encode(item).write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
+
+    // The GUI and launchd use separate processes. Serialize just the transition to
+    // a non-runnable row, never Keychain access, FFmpeg, or a launchctl invocation.
+    private func retire(_ id: UUID, failure: ScheduledRecordingFailure?, runner: Bool) throws -> Bool {
+        let lock = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard lock >= 0 else { throw RecordingError.schedulerFailed }
+        defer { Darwin.close(lock) }
+        guard flock(lock, LOCK_EX) == 0 else { throw RecordingError.schedulerFailed }
+        let url = metadataURL(id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return !runner }
+        let item = try JSONDecoder().decode(ScheduledRecording.self, from: Data(contentsOf: url))
+        guard item.id == id else { throw RecordingError.scheduleMissing }
+        // A cancelling GUI owns cleanup and must never have its row resurrected.
+        if runner && item.failure != nil { return false }
+        try persist(ScheduledRecording(id: id, channelName: item.channelName, start: item.start, end: item.end,
+                                       mode: item.mode, audioTrackNumber: item.audioTrackNumber, failure: failure ?? .cleanup))
+        return true
+    }
+
+    private func remove(_ id: UUID, failure: ScheduledRecordingFailure? = nil, runner: Bool = false) async throws {
+        var firstError: (any Error)?
+        do {
+            guard try retire(id, failure: failure, runner: runner) else { return }
+        } catch {
+            // A full disk may prevent writing a failure marker. Still revoke
+            // the secret and launch agent so a failed job cannot run again.
+            firstError = error
+        }
+        do { try secrets.delete(id: id) } catch { if firstError == nil { firstError = error } }
+        let plist = plistURL(id)
+        do { if FileManager.default.fileExists(atPath: plist.path) { try FileManager.default.removeItem(at: plist) } }
+        catch { if firstError == nil { firstError = error } }
+        // Booting out our own agent delivers SIGTERM. Finish cleanup even when
+        // the headless entry point cancels the parent task in response.
+        do { try await Task.detached { [control] in try await control.unregister(id: id) }.value }
+        catch { if firstError == nil { firstError = error } }
+        if let firstError { throw firstError }
+        if failure == nil {
+            let url = metadataURL(id)
+            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        }
+    }
+
+    private static func checkClaim(_ descriptor: Int32) throws {
+        try Task.checkCancellation()
+        var info = stat()
+        // An atomic replacement by cancel() invalidates the old descriptor.
+        guard fstat(descriptor, &info) == 0, info.st_nlink > 0 else { throw CancellationError() }
+    }
+
     public func run(_ id: UUID) async throws {
         guard !busy.contains(id), running[id] == nil else { throw RecordingError.alreadyRecording }
         let url = metadataURL(id)
-        guard FileManager.default.fileExists(atPath: url.path) else { throw RecordingError.scheduleMissing }
+        let claim = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard claim >= 0 else { throw RecordingError.scheduleMissing }
+        defer { Darwin.close(claim) }
+        guard flock(claim, LOCK_EX | LOCK_NB) == 0 else { throw RecordingError.alreadyRecording }
         let item = try JSONDecoder().decode(ScheduledRecording.self, from: Data(contentsOf: url))
+        guard item.id == id, item.failure == nil else { throw RecordingError.scheduleMissing }
         let recorder = Recorder(); running[id] = recorder
+        defer { running[id] = nil }
         do {
             guard item.end > Date(), item.end > item.start else { throw RecordingError.invalidSchedule }
-            let payload = try JSONDecoder().decode(Payload.self, from: secrets.load(id: id))
             // launchd calendar precision is one minute. Never begin before the requested second.
             while Date() < item.start {
-                guard !busy.contains(id), running[id] === recorder else { throw CancellationError() }
+                try Self.checkClaim(claim)
                 try await Task.sleep(for: .milliseconds(100))
             }
-            guard !busy.contains(id), running[id] === recorder else { throw CancellationError() }
-            guard item.end > Date() else { throw RecordingError.invalidSchedule }
+            try Self.checkClaim(claim)
+            let payload = try JSONDecoder().decode(Payload.self, from: secrets.load(id: id))
             let original = payload.request
-            let remaining = item.end.timeIntervalSinceNow
-            let duration = min(original.duration ?? remaining, remaining)
+            let end = min(item.end, original.duration.map { Date().addingTimeInterval($0) } ?? item.end)
+            guard end > Date() else { throw RecordingError.invalidSchedule }
+            // A buffered HLS source can deliver minutes of media in seconds.
+            // Live recordings stop at the scheduled wall time, not at a media timestamp.
             let request = RecordingRequest(streamURL: original.streamURL, channelName: original.channelName,
                 programmeTitle: original.programmeTitle, directory: original.directory, mode: original.mode,
-                bitrate: original.bitrate, duration: duration, filenameTemplate: original.filenameTemplate)
-            _ = try await recorder.start(request, ffmpegPath: payload.ffmpegPath)
+                bitrate: original.bitrate, duration: original.streamURL.isFileURL ? end.timeIntervalSinceNow : nil,
+                filenameTemplate: original.filenameTemplate, audioTrack: original.audioTrack)
             try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { try await recorder.waitUntilFinished() }
                 group.addTask {
-                    try await Task.sleep(for: .seconds(max(0, item.end.timeIntervalSinceNow)))
-                    try await recorder.stop()
+                    try Self.checkClaim(claim)
+                    _ = try await recorder.start(request, ffmpegPath: payload.ffmpegPath)
+                    try await recorder.waitUntilFinished()
+                    if !original.streamURL.isFileURL && Date() < end { throw ScheduledRecordingFailure.endedEarly }
+                }
+                group.addTask {
+                    while end > Date() {
+                        try Self.checkClaim(claim)
+                        try await Task.sleep(for: .seconds(min(0.25, max(0, end.timeIntervalSinceNow))))
+                    }
+                    try Self.checkClaim(claim)
+                    guard try await recorder.stop() else { throw RecordingError.invalidSchedule }
                 }
                 _ = try await group.next()
                 group.cancelAll()
             }
-            running[id] = nil
-            try await remove(id)
         } catch {
-            _ = try? await recorder.stop(); running[id] = nil
-            try? await remove(id)
+            _ = try? await recorder.stop()
+            let failure: ScheduledRecordingFailure
+            switch error {
+            case RecordingError.invalidSchedule: failure = .expired
+            case ScheduledRecordingFailure.endedEarly: failure = .endedEarly
+            case RecordingError.noAudioTracks, RecordingError.audioTrackUnavailable: failure = .audioTrackUnavailable
+            default: failure = .recording
+            }
+            try? await remove(id, failure: failure, runner: true)
             throw error
         }
+        try await remove(id, runner: true)
     }
 }

@@ -23,6 +23,8 @@ public sealed class FfmpegArgumentBuilder : IFfmpegArgumentBuilder
             "-hide_banner",
             "-loglevel",
             "warning",
+            "-abort_on",
+            "empty_output",
             "-rw_timeout",
             "15000000",
             "-i",
@@ -48,7 +50,10 @@ public sealed class FfmpegArgumentBuilder : IFfmpegArgumentBuilder
     private static void BuildStreamCopy(List<string> arguments, RecordingRequest request)
     {
         arguments.AddRange(["-map", "0:v?"]);
-        AddAudioMap(arguments, request);
+        if (request.Container == StreamContainer.MpegTransportStream)
+            arguments.AddRange(["-map", "0:a?"]);
+        else
+            AddAudioMap(arguments, request);
         arguments.AddRange(["-map", "0:s?", "-c", "copy"]);
         arguments.AddRange(request.Container switch
         {
@@ -90,6 +95,18 @@ public sealed class FfmpegArgumentBuilder : IFfmpegArgumentBuilder
 
     private static void AddAudioMap(List<string> arguments, RecordingRequest request)
     {
+        if (request.Mode == RecordingMode.AudioOnly && request.SelectedAudioTrack is { } track)
+        {
+            var selected = track switch
+            {
+                { TransportStreamId: int id } => FormattableString.Invariant($"0:a:i:0x{id:x}"),
+                { AudioOrdinal: int ordinal } => FormattableString.Invariant($"0:a:{ordinal}"),
+                _ => FormattableString.Invariant($"0:{track.StreamIndex}"),
+            };
+            arguments.AddRange(["-map", selected]);
+            return;
+        }
+
         var map = request.TrackSelection switch
         {
             AudioTrackSelection.All => "0:a?",
@@ -112,8 +129,11 @@ public sealed class FfmpegArgumentBuilder : IFfmpegArgumentBuilder
             throw new ArgumentException(T("Adres źródła nagrania musi być bezwzględny.", "The recording source must have an absolute address."), nameof(request));
         }
 
-        if (request.TrackSelection == AudioTrackSelection.Specific && request.AudioTrackIndex is null
-            || request.TrackSelection is AudioTrackSelection.Specific or AudioTrackSelection.Current && request.AudioTrackIndex is < 0)
+        var usesLegacyTrackIndex = request.Mode == RecordingMode.AudioOnly
+            ? request.SelectedAudioTrack is null
+            : request.Container != StreamContainer.MpegTransportStream;
+        if (usesLegacyTrackIndex && (request.TrackSelection == AudioTrackSelection.Specific && request.AudioTrackIndex is null
+            || request.TrackSelection is AudioTrackSelection.Specific or AudioTrackSelection.Current && request.AudioTrackIndex is < 0))
         {
             throw new ArgumentException(T("Dla konkretnej ścieżki wymagany jest nieujemny indeks.", "A specific track requires a nonnegative index."), nameof(request));
         }

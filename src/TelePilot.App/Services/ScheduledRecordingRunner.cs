@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using TelePilot.App.Models;
 using TelePilot.Core.Models;
@@ -61,12 +62,7 @@ internal static class ScheduledRecordingRunner
             entry = claimed;
             ownedStatus = ScheduledRecordingStatus.Recording;
 
-            var protector = new WindowsCurrentUserDataProtector();
-            var streamUrl = protector.Unprotect(entry.ProtectedStreamUrl);
-            if (!Uri.TryCreate(streamUrl, UriKind.Absolute, out var streamUri))
-            {
-                throw new InvalidOperationException(T("Zapisany adres strumienia jest nieprawidłowy.", "The saved stream address is invalid."));
-            }
+            var request = CreateRequest(entry, new WindowsCurrentUserDataProtector());
 
             var locator = new FfmpegLocator();
             var ffmpeg = await locator.FindAsync(
@@ -75,33 +71,28 @@ internal static class ScheduledRecordingRunner
                 cancellationToken).ConfigureAwait(false);
             if (ffmpeg is null)
             {
-                throw new InvalidOperationException(T("Nie znaleziono FFmpeg.", "FFmpeg was not found."));
+                throw new ScheduledRecordingFailureException(T("Nie znaleziono FFmpeg.", "FFmpeg was not found."));
             }
-
-            var channel = new Channel(
-                new ChannelId(entry.ChannelId),
-                new PlaylistSourceId(entry.PlaylistSourceId),
-                entry.ChannelName,
-                streamUri.AbsoluteUri);
-            var recordingPreferences = new RecordingPreferences
-            {
-                OutputDirectory = entry.OutputDirectory,
-                AudioFormat = entry.AudioFormat,
-                AudioBitrateKbps = entry.AudioBitrateKbps,
-                FileNameTemplate = entry.FileNameTemplate,
-            };
-            var request = RecordingCoordinator.CreateRequest(
-                channel,
-                streamUri,
-                entry.ProgrammeTitle,
-                entry.Mode,
-                recordingPreferences,
-                entry.Start);
 
             await using var recordingService = new FfmpegRecordingService(
                 new FfmpegArgumentBuilder(),
                 NullLogger<FfmpegRecordingService>.Instance);
-            await recordingService.StartAsync(ffmpeg.ExecutablePath, request, cancellationToken).ConfigureAwait(false);
+            using (var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                var startupRemaining = entry.End - DateTimeOffset.Now;
+                if (startupRemaining <= TimeSpan.Zero)
+                    throw new ScheduledRecordingFailureException(T("Zadanie nie zdążyło rozpocząć nagrywania.", "The task could not start recording in time."));
+                if (startupRemaining <= TimeSpan.FromSeconds(15))
+                    startup.CancelAfter(startupRemaining);
+                try
+                {
+                    await recordingService.StartAsync(ffmpeg.ExecutablePath, request, startup.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && startup.IsCancellationRequested)
+                {
+                    throw new ScheduledRecordingFailureException(T("Zadanie nie zdążyło rozpocząć nagrywania.", "The task could not start recording in time."));
+                }
+            }
             var remaining = entry.End - DateTimeOffset.Now;
             if (remaining > TimeSpan.Zero)
             {
@@ -112,7 +103,7 @@ internal static class ScheduledRecordingRunner
                 if (completedTask == completionTask)
                 {
                     var progress = await completionTask.ConfigureAwait(false);
-                    throw new InvalidOperationException(
+                    throw new ScheduledRecordingFailureException(
                         progress.State == RecordingState.Error
                             ? T("FFmpeg zakończył zaplanowane nagranie błędem.", "FFmpeg encountered an error during the scheduled recording.")
                             : T("Źródło zakończyło się przed zaplanowanym czasem.", "The source ended before the scheduled time."));
@@ -138,10 +129,37 @@ internal static class ScheduledRecordingRunner
         }
     }
 
+    internal static RecordingRequest CreateRequest(ScheduledRecordingEntry entry, ICurrentUserDataProtector protector)
+    {
+        var streamUrl = protector.Unprotect(entry.ProtectedStreamUrl);
+        if (!Uri.TryCreate(streamUrl, UriKind.Absolute, out var streamUri))
+            throw new InvalidOperationException(T("Zapisany adres strumienia jest nieprawidłowy.", "The saved stream address is invalid."));
+
+        var track = entry.Mode == RecordingMode.AudioOnly && entry.ProtectedSelectedAudioTrack is { } protectedTrack
+            ? JsonSerializer.Deserialize<RecordingAudioTrack>(protector.Unprotect(protectedTrack))
+                ?? throw new SelectedRecordingAudioTrackException()
+            : null;
+        var channel = new Channel(new ChannelId(entry.ChannelId), new PlaylistSourceId(entry.PlaylistSourceId),
+            entry.ChannelName, streamUri.AbsoluteUri);
+        var preferences = new RecordingPreferences
+        {
+            OutputDirectory = entry.OutputDirectory,
+            AudioFormat = entry.AudioFormat,
+            AudioBitrateKbps = entry.AudioBitrateKbps,
+            FileNameTemplate = entry.FileNameTemplate,
+        };
+        return RecordingCoordinator.CreateRequest(channel, streamUri, entry.ProgrammeTitle, entry.Mode,
+            preferences, entry.Start, track);
+    }
+
     private static string CreateSafeError(Exception exception) => exception switch
     {
+        SelectedRecordingAudioTrackException trackError => trackError.Message,
+        ScheduledRecordingFailureException recordingError => recordingError.Message,
         UnauthorizedAccessException => T("Brak dostępu do katalogu nagrań lub pliku FFmpeg.", "Cannot access the recording folder or the FFmpeg file."),
         IOException => T("Błąd zapisu pliku nagrania.", "Could not write the recording file."),
         _ => T("Nie udało się wykonać zaplanowanego nagrania.", "Could not run the scheduled recording."),
     };
+
+    private sealed class ScheduledRecordingFailureException(string message) : InvalidOperationException(message);
 }

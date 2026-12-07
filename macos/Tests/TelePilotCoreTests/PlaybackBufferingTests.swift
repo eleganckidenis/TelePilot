@@ -290,6 +290,27 @@ struct PlaybackBufferingTests {
         #expect(HLSVariant.select([variants[2]], cap: 5) == nil)
     }
 
+    @Test func hlsRetainsMasterForRenditionGroupsAndRejectsRemoteFileReferences() throws {
+        for kind in ["AUDIO", "SUBTITLES", "VIDEO"] {
+            let manifest = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=\(kind),GROUP-ID="extra",NAME="English",URI="extra.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=1000000,\(kind)="extra"
+            picture.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000
+            combined.m3u8
+            """
+            let variants = HLSVariant.parse(manifest, baseURL: url)
+            #expect(variants.count == 2)
+            #expect(HLSVariant.select(variants, cap: 2) == nil)
+            #expect(HLSVariant.select(variants, cap: 5)?.url.lastPathComponent == "combined.m3u8")
+        }
+        let local = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nfile:///synthetic/clip.m3u8"
+        #expect(HLSVariant.parse(local, baseURL: url).isEmpty)
+        let localBase = URL(fileURLWithPath: "/synthetic/master.m3u8")
+        #expect(HLSVariant.parse(local, baseURL: localBase).first?.url.isFileURL == true)
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["TELEPILOT_TEST_HTTP_BASE"] != nil))
     func redirectedHLSProbeResolvesVariantsAgainstFinalURL() async throws {
         let address = try #require(ProcessInfo.processInfo.environment["TELEPILOT_TEST_HTTP_BASE"])

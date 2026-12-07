@@ -1,6 +1,6 @@
 # Lista kontrolna wydania TelePilot
 
-## Aktualny zakres 2.1.8
+## Aktualny zakres 2.1.9
 
 - Windows x64 i ARM64: pełne testy na właściwych runnerach Windows, natywne syntetyczne
   odtwarzanie, budowanie instalatora, weryfikacja FFmpeg i SHA-256. Wydanie bez
@@ -14,6 +14,7 @@
   uczciwie w raporcie; testy automatyczne nie dowodzą odsłuchu czytnika ekranu.
 
 - Sprawdź pierwszy start, oba języki, ustawienia po restarcie i powrót fokusu z Menedżera playlist. Na obu platformach zweryfikuj opis zmian przed pobraniem, odroczenie, zgodę na transfer oraz odrzucenie uszkodzonej paczki.
+- Nagraj kanał testowy z dwiema ścieżkami dźwiękowymi do oryginalnego TS. Otwórz gotowy plik i sprawdź obecność obu ścieżek. W planerze wybierz Audio i drugą ścieżkę, po czym sprawdź, czy zaplanowane nagranie zawiera wyłącznie wybrany dźwięk. Klawiaturą sprawdź dostęp do wyboru ścieżki, odświeżenia i anulowania.
 - Sprawdź poziom dźwięku po zmianie kanału i po restarcie oraz działanie suwaka i skrótów na niskich poziomach. Wczytaj dużą playlistę z opóźnionym EPG, uruchom kanał przed pobraniem programu i sprawdź fokus po uzupełnieniu programu.
 - Na Windows przytrzymaj skrót głośności i szybko zmień kierunek ruchu suwaka. Następnie zamknij aplikację i potwierdź przywrócenie ostatniej wartości. Klawiszem Alt otwórz menu, rozwiń podmenu i naciśnij ponownie Alt. Sprawdź zamknięcie menu, powrót fokusu oraz skróty z Alt.
 - Na Windows sprawdź obraz od krawędzi do krawędzi po F11, odczyt kontrolek po Tab i Shift+Tab oraz powrót fokusu po Escape z odtwarzacza i z widoku dzielonego.

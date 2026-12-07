@@ -194,6 +194,7 @@ internal sealed class ReleaseUpdate(HttpClient client, string directory, Archite
             token.ThrowIfCancellationRequested();
             File.Move(partial, destination, overwrite: true);
             RemoveOldDownloads(asset.Name);
+            progress?.Report(100);
             return destination;
         }
         finally
@@ -319,11 +320,12 @@ internal sealed class ReleaseUpdate(HttpClient client, string directory, Archite
             }
 
             sha256.AppendData(buffer.AsSpan(0, count));
-            var percent = (int)(total * 100 / asset.Size);
-            if (percent != previousPercent) { previousPercent = percent; progress?.Report(percent); }
             if (output is not null)
             {
                 await output.WriteAsync(buffer.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+                // Reserve 100% for the verified file at its final destination.
+                var percent = Math.Min(99, (int)(total * 100 / asset.Size));
+                if (percent != previousPercent) { previousPercent = percent; progress?.Report(percent); }
             }
         }
 

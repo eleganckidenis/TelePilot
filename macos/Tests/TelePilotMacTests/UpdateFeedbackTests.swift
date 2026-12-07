@@ -31,12 +31,13 @@ private final class FeedbackProtocol: URLProtocol, @unchecked Sendable {
         if url == ReleaseUpdate.latestReleaseURL {
             let data = mode == "missing asset" ? ReleaseUpdateTests.release(assets: []) : ReleaseUpdateTests.release()
             client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
-        } else if mode == "slow" {
+        } else if mode == "slow" || mode == "corrupt full block" {
             client?.urlProtocol(self, didLoad: ReleaseUpdateTests.payload.prefix(4))
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1) { [self] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + (mode == "slow" ? 1 : 0.35)) { [self] in
                 lock.lock(); let cancelled = stopped; lock.unlock()
                 guard !cancelled else { return }
-                client?.urlProtocol(self, didLoad: ReleaseUpdateTests.payload.dropFirst(4)); client?.urlProtocolDidFinishLoading(self)
+                let rest = mode == "slow" ? ReleaseUpdateTests.payload.dropFirst(4) : Data(repeating: 0, count: 64 * 1024 - 4)
+                client?.urlProtocol(self, didLoad: rest); client?.urlProtocolDidFinishLoading(self)
             }
         } else {
             client?.urlProtocol(self, didLoad: ReleaseUpdateTests.payload); client?.urlProtocolDidFinishLoading(self)
@@ -115,6 +116,14 @@ struct UpdateFeedbackTests {
         #expect(!panel.progressBar.isHidden)
     }
 
+    @MainActor @Test func checkResultsReplaceTheManualCheckingStatusAndKeepAutomaticChecksQuietWhenCurrent() throws {
+        let version = try #require(UpdateVersion("2.10.0"))
+        #expect(UpdateStartup.checkResultMessage(available: nil, manual: false) == nil)
+        #expect(UpdateStartup.checkResultMessage(available: nil, manual: true) == l("TelePilot jest aktualny.", "TelePilot is up to date."))
+        #expect(UpdateStartup.checkResultMessage(available: version, manual: true) == l("Dostępna jest wersja 2.10.0.", "Version 2.10.0 is available."))
+        #expect(UpdateStartup.checkResultMessage(available: version, manual: false)?.contains("2.10.0") == true)
+    }
+
     @MainActor @Test func feedbackUsesSafeCategoriesInsteadOfRawNetworkDiagnostics() {
         let errors: [Error] = [ReleaseUpdate.UpdateError.metadataHTTP(429), ReleaseUpdate.UpdateError.invalidMetadata,
                                ReleaseUpdate.UpdateError.invalidDownload, ReleaseUpdate.UpdateError.fileUnavailable,
@@ -175,6 +184,21 @@ struct UpdateFeedbackTests {
         #expect(progress.snapshot().last == Double(asset.size))
         #expect(try ReleaseUpdate.verify(file, asset: asset))
     }
+    @Test func corruptFullBufferNeverReportsCompletion() async throws {
+        let folder = folder(); defer { try? FileManager.default.removeItem(at: folder) }
+        let session = session("corrupt full block"); defer { session.invalidateAndCancel() }
+        let update = ReleaseUpdate(directory: folder)
+        let original = try #require(try await update.check(current: UpdateVersion("2.0.0")!, session: session))
+        let asset = UpdateAsset(version: original.version, name: original.name, url: original.url,
+                                size: 64 * 1024, sha256: original.sha256, notes: nil)
+        let progress = UpdateObservations()
+        await #expect(throws: ReleaseUpdate.UpdateError.invalidDownload) {
+            try await update.download(asset, session: session) { received, _ in progress.append(Double(received)) }
+        }
+        #expect(progress.snapshot() == [0])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+    }
+
     @Test func cancelledDownloadRemovesItsPartialFile() async throws {
         let folder = folder(); defer { try? FileManager.default.removeItem(at: folder) }
         let session = session("slow"); defer { session.invalidateAndCancel() }

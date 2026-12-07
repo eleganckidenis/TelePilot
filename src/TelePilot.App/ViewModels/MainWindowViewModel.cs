@@ -39,6 +39,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     private Dictionary<string, Channel> channelsById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Channel> playbackChannelsById = new(StringComparer.Ordinal);
     private readonly Dictionary<int, Channel> pendingPlaybackChannels = [];
+    private CancellationTokenSource? favoriteLoadCancellation;
     private int dispatchedPlaybackActivation;
     private Dictionary<string, ChannelListItemViewModel> channelItemsById = new(StringComparer.Ordinal);
     private CancellationTokenSource? playlistLoadCancellation;
@@ -47,11 +48,13 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     private IReadOnlyList<string> loadedPlaylistEpgUrls = [];
     private Uri? loadedPlaylistBaseUri;
     private PlaylistSourceId? loadedSourceId;
+    private Dictionary<Guid, FavoriteChannelPreference> loadedFavoriteRemaps = [];
     private CancellationTokenSource? searchFilterCancellation;
     private PlaylistSourceItemViewModel? selectedSource;
     private ChannelListItemViewModel? selectedChannel;
     private string searchText = string.Empty;
     private string selectedGroup = AllGroupsLabel;
+    private readonly Dictionary<string, string> playlistGroupTitles = new(StringComparer.CurrentCultureIgnoreCase);
     private bool rebuildingGroups;
     private ChannelSortOption selectedSort;
     private string currentChannelName = T("Nic nie jest odtwarzane", "Nothing is playing");
@@ -241,7 +244,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     public bool IsChannelGroupFilterVisible => SelectedSectionIndex == 0 && IsChannelListViewVisible;
 
-    public string SearchAccessibleName => IsFavoritesSection ? "Szukaj ulubionych" : T("Szukaj kanałów", "Search channels");
+    public string SearchAccessibleName => IsFavoritesSection ? T("Szukaj ulubionych", "Search favorites") : T("Szukaj kanałów", "Search channels");
 
     public string SearchLabel => "_" + SearchAccessibleName;
 
@@ -249,7 +252,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         ? T("Wpisuj nazwę, aby filtrować ulubione kanały ze wszystkich źródeł.", "Type a name to filter favorite channels from all sources.")
         : T("Wpisuj nazwę, grupę lub identyfikator, aby filtrować kanały.", "Type a name, group or ID to filter channels.");
 
-    public string SearchWatermark => IsFavoritesSection ? T("Nazwa ulubionego kanału", "Favorite channel name") : "Nazwa, grupa lub identyfikator";
+    public string SearchWatermark => IsFavoritesSection ? T("Nazwa ulubionego kanału", "Favorite channel name") : T("Nazwa, grupa lub identyfikator", "Name, group or ID");
 
     public bool IsChannelsViewEnabled => !IsArchiveSection && IsChannelListViewVisible;
 
@@ -624,10 +627,20 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
                 Sources.Add(new PlaylistSourceItemViewModel(source));
             }
 
-            SelectedSource = Sources.FirstOrDefault();
+            // Local sources open from the managed snapshot. A remote source has
+            // no offline copy, so opting out must prevent the startup request.
+            SelectedSource = Sources.FirstOrDefault(item => item.Source.Kind == PlaylistSourceKind.File || item.Source.RefreshOnStartup)
+                ?? Sources.FirstOrDefault();
             if (SelectedSource is null)
             {
                 accessibleStatus.ReportStatus(T("Dodaj playlistę z pliku lub adresu URL, aby wyświetlić kanały.", "Add a playlist from a file or URL to show channels."));
+                return;
+            }
+
+            if (SelectedSource.Source is { Kind: PlaylistSourceKind.Url, RefreshOnStartup: false })
+            {
+                accessibleStatus.ReportStatus(T("Automatyczne odświeżanie jest wyłączone. Otwórz playlistę w Menedżerze playlist.",
+                    "Automatic refresh is off. Open a playlist in Playlist Manager."));
                 return;
             }
 
@@ -671,6 +684,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     public async Task PlayFavoriteAsync(Guid playlistSourceId, Guid channelId)
     {
+        favoriteLoadCancellation?.Cancel();
         var sourceItem = Sources.FirstOrDefault(item => item.Source.Id.Value == playlistSourceId);
         if (sourceItem is null)
         {
@@ -682,8 +696,27 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
         if (loadedSourceId?.Value != playlistSourceId)
         {
-            SelectedSource = sourceItem;
-            await LoadSourceAsync(sourceItem.Source);
+            // Loading the playlist is part of the play request. Stop and a
+            // newer Play must be able to supersede it before native playback.
+            using var cancellation = new CancellationTokenSource();
+            favoriteLoadCancellation = cancellation;
+            try
+            {
+                var loaded = await LoadSourceAsync(sourceItem.Source, cancellationToken: cancellation.Token);
+                if (!loaded || disposed || cancellation.IsCancellationRequested || loadedSourceId != sourceItem.Source.Id)
+                {
+                    return;
+                }
+                if (loadedFavoriteRemaps.TryGetValue(channelId, out var updated)) channelId = updated.ChannelId;
+                SelectedSource = sourceItem;
+            }
+            finally
+            {
+                if (ReferenceEquals(favoriteLoadCancellation, cancellation))
+                {
+                    favoriteLoadCancellation = null;
+                }
+            }
         }
 
         var channelIdText = channelId.ToString("D");
@@ -831,10 +864,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
                 .ToList();
             if (isFavorite)
             {
-                favorites.Add(new FavoriteChannelPreference(
-                    channel.PlaylistSourceId.Value,
-                    channel.Id.Value,
-                    channel.Name));
+                favorites.Add(FavoriteReconciliation.Create(channel, allChannels));
             }
 
             await preferencesService.SaveAsync(
@@ -972,7 +1002,6 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         try
         {
             await recordingCoordinator.StopAsync();
-            accessibleStatus.AnnounceStatus(T("Nagrywanie zatrzymane. Plik został zapisany.", "Recording stopped. The file was saved."));
         }
         catch (Exception exception)
         {
@@ -993,7 +1022,8 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task ScheduleRecordingAsync(string channelId, ProgramItemViewModel? programme)
     {
-        if (!channelsById.TryGetValue(channelId, out var channel))
+        var scheduleChannels = new Dictionary<string, Channel>(channelsById, StringComparer.Ordinal);
+        if (!scheduleChannels.ContainsKey(channelId))
         {
             await windowService.ShowMessageAsync(
                 T("Kanał niedostępny", "Channel unavailable"),
@@ -1001,42 +1031,43 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var channelItems = allChannels.Select(item => channelItemsById[item.Id.ToString()]).ToArray();
-        // The scheduling dialog stores time with one-minute precision. Start at
-        // least two whole minutes ahead so trimming seconds can never turn the
-        // suggested value into a time that has already passed.
-        var localNow = DateTime.Now;
-        var minimumStart = new DateTimeOffset(
-            new DateTime(
-                localNow.Year,
-                localNow.Month,
-                localNow.Day,
-                localNow.Hour,
-                localNow.Minute,
-                0,
-                DateTimeKind.Local).AddMinutes(2));
-        var start = programme is null || programme.Start <= minimumStart ? minimumStart : programme.Start;
-        var end = programme?.End ?? start.AddHours(1);
-        if (end <= start)
+        if (!ScheduleRecordingViewModel.TryGetScheduleTimes(DateTimeOffset.Now, programme, out var start, out var end))
         {
-            end = start.AddHours(1);
+            await ReportFailureAsync(T("Nie udało się zaplanować nagrania", "Could not schedule recording"),
+                T("Audycja zakończyła się lub pozostało zbyt mało czasu na zaplanowanie nagrania.",
+                    "The programme has ended or too little time remains to schedule its recording."));
+            return;
         }
 
+        var channelItems = allChannels.Select(item => channelItemsById[item.Id.ToString()]).ToArray();
         var dialog = new ScheduleRecordingViewModel(
             channelItems,
             channelId,
             start,
             end,
-            programme?.Title);
-        var request = await windowService.ShowScheduleRecordingAsync(dialog);
+            programme?.Title,
+            (id, cancellationToken) => recordingCoordinator.DiscoverAudioTracksAsync(scheduleChannels[id], cancellationToken));
+        RecordingScheduleRequest? request;
+        try
+        {
+            request = await windowService.ShowScheduleRecordingAsync(dialog);
+        }
+        finally
+        {
+            dialog.CancelAudioTrackDiscovery();
+        }
         if (request is null)
         {
             return;
         }
 
-        if (!channelsById.TryGetValue(request.ChannelId, out channel))
+        if (!channelsById.TryGetValue(request.ChannelId, out var channel)
+            || !scheduleChannels.TryGetValue(request.ChannelId, out var initialChannel)
+            || initialChannel.PlaylistSourceId != channel.PlaylistSourceId
+            || !string.Equals(initialChannel.StreamUrl, channel.StreamUrl, StringComparison.Ordinal))
         {
-            await windowService.ShowMessageAsync(T("Kanał niedostępny", "Channel unavailable"), T("Wybrany kanał nie jest już dostępny.", "The selected channel is no longer available."));
+            await ReportFailureAsync(T("Kanał niedostępny", "Channel unavailable"),
+                T("Źródło wybranego kanału uległo zmianie. Otwórz ponownie okno planowania.", "The selected channel source changed. Reopen the scheduling dialog."));
             return;
         }
 
@@ -1105,6 +1136,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         }
 
         disposed = true;
+        favoriteLoadCancellation?.Cancel();
         terminalReturnCancellation?.Cancel();
         terminalReturnCancellation?.Dispose();
         terminalReturnCancellation = null;
@@ -1225,7 +1257,6 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
                 PlaylistSourceKind.Url,
                 input.Address.AbsoluteUri,
                 input.RefreshOnStartup);
-            await sourceStore.SaveAsync(source);
         }
         catch (Exception)
         {
@@ -1234,10 +1265,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var item = new PlaylistSourceItemViewModel(source);
-        Sources.Add(item);
-        SelectedSource = item;
-        await LoadSourceAsync(source);
+        await LoadSourceAsync(source, addUrlSource: true);
     }
 
     private async Task RemoveSelectedSourceAsync()
@@ -1349,7 +1377,8 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             : LoadSourceAsync(SelectedSource.Source, refreshLocalFile: true);
     }
 
-    private async Task LoadSourceAsync(PlaylistSource source, bool refreshLocalFile = false, CancellationToken cancellationToken = default)
+    private async Task<bool> LoadSourceAsync(PlaylistSource source, bool refreshLocalFile = false,
+        bool addUrlSource = false, CancellationToken cancellationToken = default)
     {
         playlistLoadCancellation?.Cancel();
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1371,9 +1400,47 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             {
                 var message = result.Error?.Message ?? T("Nieznany błąd wczytywania playlisty.", "Unknown error loading the playlist.");
                 await ReportFailureAsync(T($"Nie udało się wczytać źródła {source.Name}", $"Could not load source {source.Name}"), message);
-                return;
+                return false;
             }
 
+            if (addUrlSource)
+            {
+                try
+                {
+                    await sourceStore.SaveAsync(source, token);
+                }
+                catch (Exception) when (!token.IsCancellationRequested)
+                {
+                    await ReportFailureAsync(T("Nie udało się dodać playlisty z URL", "Could not add the playlist from a URL"),
+                        T("Sprawdź dostęp do katalogu danych TelePilot i spróbuj ponownie.", "Check access to the TelePilot data folder and try again."));
+                    return false;
+                }
+                var item = new PlaylistSourceItemViewModel(source);
+                Sources.Add(item);
+                token.ThrowIfCancellationRequested();
+                SelectedSource = item;
+            }
+
+            var current = preferencesService.Current;
+            var remaps = FavoriteReconciliation.Changes(source.Id, result.Playlist.Channels, current.Favorites);
+            if (remaps.Count > 0)
+            {
+                var updatedFavorites = current.Favorites.Select(item => item.PlaylistSourceId == source.Id.Value
+                    ? remaps.GetValueOrDefault(item.ChannelId, item) : item).ToList();
+                await preferencesService.SaveAsync(new AppPreferences
+                {
+                    ChannelSortMode = current.ChannelSortMode,
+                    ExternalEpgUrl = current.ExternalEpgUrl,
+                    Language = current.Language,
+                    ArchiveSources = [.. current.ArchiveSources],
+                    Recording = current.Recording,
+                    Buffering = current.Buffering,
+                    Favorites = updatedFavorites,
+                }, token);
+                ReloadFavoriteChannels();
+                token.ThrowIfCancellationRequested();
+            }
+            loadedFavoriteRemaps = remaps;
             var baseUri = source.GetResolutionBaseUri();
             var epgUrls = result.Playlist.Header.EpgUrls;
             var guideChanged = loadedSourceId != source.Id ||
@@ -1397,6 +1464,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             // Playlists are usable while the TV guide downloads and indexes its data.
             epgConfiguration = ConfigureEpgAsync();
             Archive.UpdateChannels(GetConfiguredArchiveChannels(), epgConfiguration);
+            return !token.IsCancellationRequested;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -1405,6 +1473,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             {
                 accessibleStatus.ReportStatus(T("Anulowano wczytywanie playlisty.", "Playlist loading canceled."));
             }
+            return false;
         }
         catch (Exception exception)
         {
@@ -1412,6 +1481,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             {
                 await ReportFailureAsync(T($"Nie udało się wczytać źródła {source.Name}", $"Could not load source {source.Name}"), exception.Message);
             }
+            return false;
         }
         finally
         {
@@ -1434,6 +1504,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         using var cancellation = new CancellationTokenSource();
         epgLoadCancellation = cancellation;
         var failed = false;
+        var clearProgrammeItems = false;
         try
         {
             var externalUrl = preferencesService.Current.ExternalEpgUrl;
@@ -1448,10 +1519,11 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             catch (Exception) when (!cancellation.IsCancellationRequested)
             {
                 failed = true;
+                clearProgrammeItems = true;
             }
 
             cancellation.Token.ThrowIfCancellationRequested();
-            UpdateCurrentProgramItems(DateTimeOffset.Now, clearProgrammeItems: failed);
+            UpdateCurrentProgramItems(DateTimeOffset.Now, clearProgrammeItems);
             if (reportSettingsStatus)
             {
                 Archive.UpdateChannels(GetConfiguredArchiveChannels());
@@ -1549,16 +1621,39 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
     {
         var allGroups = AllGroupsLabel;
         var noGroup = T("Bez grupy", "No group");
-        var groups = allChannels.Select(channel => channel.GroupTitle ?? noGroup)
-                     .Distinct(StringComparer.CurrentCultureIgnoreCase)
-                     .OrderBy(value => value, StringComparer.CurrentCultureIgnoreCase)
-                     .Prepend(allGroups);
+        var comparer = StringComparer.CurrentCultureIgnoreCase;
+        var selectedTitle = playlistGroupTitles.GetValueOrDefault(selectedGroup);
+        var titles = allChannels.Select(channel => channel.GroupTitle).OfType<string>().Distinct(comparer).ToArray();
+        var used = new HashSet<string>(titles, comparer) { allGroups, noGroup };
+        playlistGroupTitles.Clear();
+        foreach (var title in titles)
+        {
+            var label = title;
+            if (comparer.Equals(title, allGroups) || comparer.Equals(title, noGroup))
+            {
+                // Reserve both synthetic choices even when a playlist uses
+                // their literal names, including our disambiguating suffix.
+                var stem = T($"{title} (grupa z playlisty)", $"{title} (playlist group)");
+                label = stem;
+                for (var suffix = 2; !used.Add(label); suffix++) label = $"{stem} {suffix}";
+            }
+            playlistGroupTitles.Add(label, title);
+        }
+
+        var groups = playlistGroupTitles.Keys.ToList();
+        if (allChannels.Any(channel => channel.GroupTitle is null)) groups.Add(noGroup);
+        groups.Sort(comparer);
+        groups.Insert(0, allGroups);
 
         rebuildingGroups = true;
         try
         {
             Groups.ReplaceAll(groups);
-            if (!Groups.Contains(selectedGroup))
+            if (selectedTitle is not null)
+            {
+                selectedGroup = playlistGroupTitles.FirstOrDefault(pair => comparer.Equals(pair.Value, selectedTitle)).Key ?? allGroups;
+            }
+            else if (!Groups.Contains(selectedGroup))
             {
                 selectedGroup = allGroups;
             }
@@ -1596,7 +1691,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         {
             var noGroup = SelectedGroup == T("Bez grupy", "No group");
             var channelsToFilter = noGroup ? allChannels.Where(channel => channel.GroupTitle is null) : allChannels;
-            var group = allGroups || noGroup ? null : SelectedGroup;
+            var group = allGroups || noGroup ? null : playlistGroupTitles.GetValueOrDefault(SelectedGroup, SelectedGroup);
             filteredItems = ChannelFilter.Apply(channelsToFilter, new ChannelFilterCriteria(SearchText, group, SelectedSort.Mode))
                 .Select(channel => channelItemsById[channel.Id.ToString()])
                 .ToArray();
@@ -1732,6 +1827,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
         bool preserveLayout = false,
         CancellationToken cancellationToken = default)
     {
+        favoriteLoadCancellation?.Cancel();
         terminalReturnCancellation?.Cancel();
         if (!preserveLayout) Interlocked.Increment(ref archiveSeekSessionGeneration);
         if (archiveProgramme is null)
@@ -1893,6 +1989,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task StopAsync()
     {
+        favoriteLoadCancellation?.Cancel();
         terminalReturnCancellation?.Cancel();
         Interlocked.Increment(ref archiveSeekSessionGeneration);
         Archive.CancelPendingPlayback();
@@ -2250,14 +2347,14 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
             if (tracks.Count == 0)
             {
                 await windowService.ShowMessageAsync(
-                    kind == MediaTrackKind.Audio ? T("Ścieżki dźwiękowe", "Audio tracks") : "Napisy",
+                    kind == MediaTrackKind.Audio ? T("Ścieżki dźwiękowe", "Audio tracks") : T("Napisy", "Subtitles"),
                     kind == MediaTrackKind.Audio
                         ? T("Odtwarzany strumień nie udostępnia listy ścieżek dźwiękowych.", "The stream does not provide a list of audio tracks.")
                         : T("Odtwarzany strumień nie udostępnia napisów.", "The stream does not provide subtitles."));
                 return;
             }
 
-            var title = kind == MediaTrackKind.Audio ? T("Ścieżki dźwiękowe", "Audio tracks") : "Napisy";
+            var title = kind == MediaTrackKind.Audio ? T("Ścieżki dźwiękowe", "Audio tracks") : T("Napisy", "Subtitles");
             var description = kind == MediaTrackKind.Audio
                 ? T("Wybierz ścieżkę dźwiękową odtwarzanego kanału.", "Choose an audio track for the current channel.")
                 : T("Wybierz ścieżkę napisów. Pozycja „Wyłączone” wyłącza napisy, jeżeli udostępnia ją strumień.", "Choose a subtitle track. Select Off to turn off subtitles when the stream offers that option.");
@@ -2423,6 +2520,7 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private async Task PlayChannelByIdAsync(string channelId, CancellationToken cancellationToken)
     {
+        favoriteLoadCancellation?.Cancel();
         terminalReturnCancellation?.Cancel();
         Interlocked.Increment(ref archiveSeekSessionGeneration);
         Archive.CancelPendingPlayback();
@@ -2575,6 +2673,8 @@ public sealed class MainWindowViewModel : ObservableObject, IDisposable
                 RecordingState.Error => T("Błąd nagrywania", "Recording error"),
                 _ => T("Nagrywanie nieaktywne", "No active recording"),
             };
+            if (progress.State == RecordingState.Completed && progress.OutputPath is not null)
+                accessibleStatus.AnnounceStatus(T("Nagrywanie zakończone. Plik został zapisany.", "Recording complete. The file was saved."));
         });
     }
 

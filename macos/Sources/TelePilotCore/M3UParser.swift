@@ -21,6 +21,8 @@ public enum M3UParser {
         let sourceIdentity = sourceID.uuidString
         var occurrences: [String: Int] = [:]; var inspected = false
         var streamDefaults: [String: String] = [:]
+        var headerMode: String?
+        let webOrigin = isWeb(baseURL)
         var dispatcharr = false
         for (index, raw) in text.replacingOccurrences(of: "\u{feff}", with: "").components(separatedBy: .newlines).enumerated() {
             if index % 256 == 0 { try Task.checkCancellation() }
@@ -29,18 +31,28 @@ public enum M3UParser {
             let prefix = line.hasPrefix("#") ? line.prefix(8).uppercased() : ""
             if !inspected {
                 inspected = true
+                if startsWithMarkupDocument(line) {
+                    warnings.append("Otrzymano dokument HTML lub XML zamiast playlisty.")
+                    break
+                }
                 if !prefix.hasPrefix("#EXTM3U") { warnings.append("Brak nagłówka #EXTM3U.") }
             }
             if prefix.hasPrefix("#EXTM3U") {
                 let attrs = attributes(String(line.dropFirst(7)))
-                streamDefaults.merge(attrs.filter { $0.key.hasPrefix("catchup") || $0.key == "timeshift" }) { _, new in new }
+                streamDefaults.merge(attrs.filter { $0.key.hasPrefix("catchup") || ["timeshift", "tvg-rec"].contains($0.key) }) { _, new in new }
+                headerMode = CatchUp.inheritanceMode(streamDefaults)
                 if let timezone = attrs["catchup-timezone"] {
                     dispatcharr = !timezone.trimmingCharacters(in: .whitespaces).isEmpty
                 }
                 for key in ["x-tvg-url", "url-tvg"] {
                     for candidate in (attrs[key] ?? "").split(whereSeparator: { $0 == "," || $0 == ";" }) {
                         let value = String(candidate).trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let url = location(value, baseURL: baseURL), !epgURLs.contains(url) { epgURLs.append(url) }
+                        if let url = location(value, baseURL: baseURL, webOrigin: webOrigin),
+                           !webOrigin || isWeb(url) {
+                            if !epgURLs.contains(url) { epgURLs.append(url) }
+                        } else {
+                            warnings.append("Pominięto nieprawidłowy adres EPG z nagłówka playlisty.")
+                        }
                     }
                 }
             } else if prefix.hasPrefix("#EXTINF:") {
@@ -53,11 +65,13 @@ public enum M3UParser {
                 if pending?.attributes["group-title"] == nil { pending?.attributes["group-title"] = String(line.dropFirst(8)).trimmingCharacters(in: .whitespaces) }
             } else if line.hasPrefix("#") { continue }
             else {
-                guard let url = location(line, baseURL: baseURL) else {
+                guard let url = location(line, baseURL: baseURL, webOrigin: webOrigin) else {
                     warnings.append("Pominięto nieprawidłowy adres strumienia."); pending = nil; continue
                 }
-                var attrs = streamDefaults
-                attrs.merge(pending?.attributes ?? [:]) { previous, new in new.isEmpty ? previous : new }
+                var attrs = pending?.attributes ?? [:]
+                if !streamDefaults.isEmpty {
+                    CatchUp.applyPlaylistDefaults(streamDefaults, headerMode: headerMode, to: &attrs)
+                }
                 // Match the reference client's playlist-wide Dispatcharr hint.
                 if dispatcharr { attrs["_dispatcharr"] = "1" }
                 let name = [pending?.name, attrs["tvg-name"]].compactMap { $0 }.first { !$0.isEmpty } ?? "Kanał \(channels.count + 1)"
@@ -72,10 +86,28 @@ public enum M3UParser {
         if !inspected { warnings.append("Playlista jest pusta.") }
         return Playlist(channels: channels, epgURLs: epgURLs, warnings: warnings)
     }
-    private static func location(_ value: String, baseURL: URL) -> URL? {
+    private static func isWeb(_ url: URL) -> Bool {
+        ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+    }
+    private static func startsWithMarkupDocument(_ line: String) -> Bool {
+        func startsWithToken(_ value: String, _ token: String) -> Bool {
+            guard value.prefix(token.count).lowercased() == token,
+                  let next = value.dropFirst(token.count).first else { return false }
+            return next.isWhitespace || next == ">"
+        }
+        let doctype = "<!doctype"
+        return startsWithToken(line, "<html") || startsWithToken(line, "<?xml") ||
+            (startsWithToken(line, doctype) && startsWithToken(String(line.dropFirst(doctype.count)).trimmingCharacters(in: .whitespaces), "html"))
+    }
+    private static func location(_ value: String, baseURL: URL, webOrigin: Bool) -> URL? {
         guard !value.isEmpty, !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              let url = URL(string: value, relativeTo: baseURL)?.absoluteURL, url.scheme != nil else { return nil }
-        if ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host == nil { return nil }
+              let url = URL(string: value, relativeTo: baseURL)?.absoluteURL,
+              let scheme = url.scheme?.lowercased() else { return nil }
+        if isWeb(url), (url.host ?? "").isEmpty { return nil }
+        // Backslash paths and drive letters can be local paths on Windows.
+        if webOrigin && (["file", "smb", "cifs"].contains(scheme) || value.hasPrefix("\\") || scheme.count == 1) {
+            return nil
+        }
         return url
     }
     private static func unquotedComma(_ text: String) -> String.Index? {

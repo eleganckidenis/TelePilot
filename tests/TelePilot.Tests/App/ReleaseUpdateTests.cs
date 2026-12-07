@@ -212,7 +212,9 @@ public sealed class ReleaseUpdateTests
         var update = new ReleaseUpdate(client, folder.Path, Architecture.X64);
         var asset = await update.CheckAsync(new Version(2, 0, 0), CancellationToken.None);
         Assert.NotNull(asset);
-        await Assert.ThrowsAsync<InvalidDataException>(() => update.DownloadAsync(asset, CancellationToken.None));
+        var reports = new List<int>();
+        await Assert.ThrowsAsync<InvalidDataException>(() => update.DownloadAsync(asset, CancellationToken.None, new InlineProgress(reports.Add)));
+        Assert.DoesNotContain(100, reports);
         Assert.Empty(Directory.EnumerateFileSystemEntries(folder.Path));
     }
 
@@ -287,8 +289,13 @@ public sealed class ReleaseUpdateTests
         var update = new ReleaseUpdate(client, folder.Path, Architecture.X64);
         var asset = await update.CheckAsync(new(2, 0, 2), CancellationToken.None);
         var reports = new List<int>();
-        var path = await update.DownloadAsync(asset!, CancellationToken.None, new InlineProgress(reports.Add));
+        var path = await update.DownloadAsync(asset!, CancellationToken.None, new InlineProgress(percent =>
+        {
+            if (percent == 100) Assert.True(File.Exists(Path.Combine(folder.Path, Name)));
+            reports.Add(percent);
+        }));
         Assert.Equal(100, reports.Last());
+        Assert.Single(reports, percent => percent == 100);
         Assert.True(await ReleaseUpdate.VerifyAsync(path, asset!, CancellationToken.None));
     }
 

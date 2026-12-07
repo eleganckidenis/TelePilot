@@ -1,5 +1,6 @@
 using TelePilot.Core.Models;
 using TelePilot.Infrastructure;
+using TelePilot.Playlists;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace TelePilot.Tests.Infrastructure;
@@ -24,7 +25,7 @@ public sealed class JsonPlaylistSourceStoreTests
         using var settings = new JsonSettingsStore<PlaylistSourceSettings>(
             path, () => new PlaylistSourceSettings(), NullLogger<JsonSettingsStore<PlaylistSourceSettings>>.Instance);
         using var store = new JsonPlaylistSourceStore(settings, new PlaylistPersistencePolicy(new SensitiveDataRedactor()),
-            new ManagedPlaylistFileStore(new ManagedPlaylistFilePolicy(context.ManagedDirectory)));
+            new ManagedPlaylistFileStore(new ManagedPlaylistFilePolicy(context.ManagedDirectory), new M3uPlaylistParser()));
         var token = TestContext.Current.CancellationToken;
 
         var restored = await store.GetAllAsync(token);
@@ -49,7 +50,7 @@ public sealed class JsonPlaylistSourceStoreTests
     public async Task ImportFileAsync_PersistsManagedCopyAndKeepsDisplayNameAfterOriginalIsDeleted()
     {
         using var context = new StoreContext();
-        var originalPath = context.CreateOriginalPlaylist("lista.m3u", "#EXTM3U\n");
+        var originalPath = context.CreateOriginalPlaylist("lista.m3u", "#EXTM3U\nstream.ts\n");
         var sourceId = PlaylistSourceId.New();
 
         var source = await context.Store.ImportFileAsync(new LocalPlaylistSourceImport(
@@ -70,14 +71,14 @@ public sealed class JsonPlaylistSourceStoreTests
         Assert.Equal("Lista domowa", restored.Name);
         Assert.Equal(source.Location, restored.Location);
         Assert.Equal(Path.GetFullPath(originalPath), restored.RelativeReferenceBaseLocation);
-        Assert.Equal("#EXTM3U\n", await File.ReadAllTextAsync(restored.Location));
+        Assert.Equal("#EXTM3U\nstream.ts\n", await File.ReadAllTextAsync(restored.Location));
     }
 
     [Fact]
     public async Task RemoveAsync_DeletesOnlyManagedCopyAndKeepsOriginalPlaylist()
     {
         using var context = new StoreContext();
-        var originalPath = context.CreateOriginalPlaylist("lista.m3u", "#EXTM3U");
+        var originalPath = context.CreateOriginalPlaylist("lista.m3u", "#EXTM3U\nstream.ts");
         var source = await context.Store.ImportFileAsync(new LocalPlaylistSourceImport(
             PlaylistSourceId.New(),
             "Lista domowa",
@@ -88,7 +89,7 @@ public sealed class JsonPlaylistSourceStoreTests
         Assert.Empty(context.SettingsStore.Settings.Sources);
         Assert.Empty(await context.Store.GetAllAsync());
         Assert.True(File.Exists(originalPath));
-        Assert.Equal("#EXTM3U", await File.ReadAllTextAsync(originalPath));
+        Assert.Equal("#EXTM3U\nstream.ts", await File.ReadAllTextAsync(originalPath));
         Assert.False(File.Exists(source.Location));
     }
 
@@ -96,7 +97,7 @@ public sealed class JsonPlaylistSourceStoreTests
     public async Task ImportFileAsync_WhenSettingsSaveFailsRollsBackManagedCopy()
     {
         using var context = new StoreContext(failSettingsSave: true);
-        var originalPath = context.CreateOriginalPlaylist("lista.m3u", "#EXTM3U");
+        var originalPath = context.CreateOriginalPlaylist("lista.m3u", "#EXTM3U\nstream.ts");
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => context.Store.ImportFileAsync(
             new LocalPlaylistSourceImport(PlaylistSourceId.New(), "Lista", originalPath)));
@@ -104,6 +105,31 @@ public sealed class JsonPlaylistSourceStoreTests
         Assert.True(File.Exists(originalPath));
         Assert.Empty(context.SettingsStore.Settings.Sources);
         Assert.Empty(Directory.EnumerateFiles(context.ManagedDirectory));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("#EXTM3U\n")]
+    [InlineData("#EXTM3U\n#EXTINF:-1,No stream\n")]
+    public async Task EmptyPlaylist_CannotBeImportedOrReplaceWorkingSnapshot(string invalid)
+    {
+        using var context = new StoreContext();
+        var token = TestContext.Current.CancellationToken;
+        var originalPath = context.CreateOriginalPlaylist("lista.m3u", invalid);
+        var import = new LocalPlaylistSourceImport(PlaylistSourceId.New(), "Test", originalPath);
+        await Assert.ThrowsAsync<ManagedPlaylistFileException>(() => context.Store.ImportFileAsync(import, token));
+        Assert.Empty(await context.Store.GetAllAsync(token));
+        Assert.Empty(Directory.EnumerateFiles(context.ManagedDirectory));
+
+        const string working = "streams/one.ts\n";
+        await File.WriteAllTextAsync(originalPath, working, token);
+        var source = await context.Store.ImportFileAsync(import, token);
+        await File.WriteAllTextAsync(originalPath, invalid, token);
+        await Assert.ThrowsAsync<ManagedPlaylistFileException>(() => context.Store.RefreshFileAsync(source, token));
+        File.Delete(originalPath);
+        var restored = Assert.Single(await context.Store.GetAllAsync(token));
+        Assert.Equal(working, await File.ReadAllTextAsync(restored.Location, token));
+        Assert.Empty(Directory.EnumerateFiles(context.ManagedDirectory, "*.tmp"));
     }
 
     [Fact]
@@ -165,7 +191,7 @@ public sealed class JsonPlaylistSourceStoreTests
     public async Task GetAllAsync_MigratesLegacyFileAndKeepsWorkingAfterOriginalIsDeleted()
     {
         using var context = new StoreContext();
-        var originalPath = context.CreateOriginalPlaylist("legacy.m3u", "#EXTM3U\n");
+        var originalPath = context.CreateOriginalPlaylist("legacy.m3u", "#EXTM3U\nstream.ts\n");
         var sourceId = PlaylistSourceId.New();
         context.SettingsStore.Settings.Sources.Add(new PersistedPlaylistSource(
             sourceId.Value,
@@ -185,7 +211,7 @@ public sealed class JsonPlaylistSourceStoreTests
         Assert.True(File.Exists(migrated.Location));
         Assert.Equal(Path.GetFullPath(originalPath), migrated.RelativeReferenceBaseLocation);
         Assert.Equal(migrated.Location, restored.Location);
-        Assert.Equal("#EXTM3U\n", await File.ReadAllTextAsync(restored.Location));
+        Assert.Equal("#EXTM3U\nstream.ts\n", await File.ReadAllTextAsync(restored.Location));
         var persisted = Assert.Single(context.SettingsStore.Settings.Sources);
         Assert.Equal(migrated.Location, persisted.Location);
         Assert.Equal(Path.GetFullPath(originalPath), persisted.RelativeReferenceBaseLocation);
@@ -195,7 +221,7 @@ public sealed class JsonPlaylistSourceStoreTests
     public async Task GetAllAsync_WhenLegacyMigrationSaveFailsKeepsLegacySourceAndRemovesNewCopy()
     {
         using var context = new StoreContext();
-        var originalPath = context.CreateOriginalPlaylist("legacy.m3u", "#EXTM3U");
+        var originalPath = context.CreateOriginalPlaylist("legacy.m3u", "#EXTM3U\nstream.ts");
         var sourceId = PlaylistSourceId.New();
         context.SettingsStore.Settings.Sources.Add(new PersistedPlaylistSource(
             sourceId.Value,
@@ -314,7 +340,7 @@ public sealed class JsonPlaylistSourceStoreTests
             using var store = new JsonPlaylistSourceStore(
                 settingsStore,
                 new PlaylistPersistencePolicy(new SensitiveDataRedactor()),
-                new ManagedPlaylistFileStore(new ManagedPlaylistFilePolicy(managedDirectory)));
+                new ManagedPlaylistFileStore(new ManagedPlaylistFilePolicy(managedDirectory), new M3uPlaylistParser()));
 
             Assert.Empty(await store.GetAllAsync());
             Assert.True(File.Exists(managedPath));
@@ -393,7 +419,7 @@ public sealed class JsonPlaylistSourceStoreTests
                 new PlaylistSourceSettings(),
                 failSettingsSave);
             var fileStore = new ManagedPlaylistFileStore(
-                new ManagedPlaylistFilePolicy(ManagedDirectory, maximumFileBytes));
+                new ManagedPlaylistFilePolicy(ManagedDirectory, maximumFileBytes), new M3uPlaylistParser());
             Store = new JsonPlaylistSourceStore(
                 SettingsStore,
                 new PlaylistPersistencePolicy(new SensitiveDataRedactor()),

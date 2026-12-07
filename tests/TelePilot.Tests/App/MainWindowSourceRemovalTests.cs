@@ -16,6 +16,36 @@ namespace TelePilot.Tests.App;
 
 public sealed class MainWindowSourceRemovalTests
 {
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Startup_SkipsOptedOutUrlButKeepsManualActivationAvailable(bool hasAutomaticSource)
+    {
+        var manual = new PlaylistSource(PlaylistSourceId.New(), "Manual", PlaylistSourceKind.Url,
+            "https://example.test/manual", refreshOnStartup: false);
+        var automatic = new PlaylistSource(PlaylistSourceId.New(), "Auto", PlaylistSourceKind.Url,
+            "https://example.test/auto");
+        var store = hasAutomaticSource ? new MutablePlaylistSourceStore(manual, automatic) : new MutablePlaylistSourceStore(manual);
+        var service = new SourceAwarePlaylistService();
+        using var viewModel = new MainWindowViewModel(service, store, new NoOpPlaybackService(), new EmptyEpgSourceManager(),
+            new ConfirmationWindowService(confirmResult: false), new RecordingAccessibleStatusService(), new FocusCoordinator());
+        await viewModel.InitializeAsync();
+
+        if (hasAutomaticSource)
+        {
+            Assert.Equal(automatic.Id, Assert.Single(service.LoadedSourceIds));
+        }
+        else
+        {
+            Assert.Empty(service.LoadedSourceIds);
+            Assert.Empty(viewModel.Channels);
+        }
+        viewModel.SelectedSource = viewModel.Sources[0];
+        await viewModel.ActivateSourceCommand.ExecuteAsync(null);
+        Assert.Equal(manual.Id, service.LoadedSourceIds[^1]);
+        Assert.Equal("Kanał Manual", Assert.Single(viewModel.Channels).Name);
+    }
+
     [AvaloniaFact]
     public async Task AddFileSources_WhenSecondImportFailsKeepsFirstSelectedAndReportsSafeSummary()
     {
@@ -118,6 +148,25 @@ public sealed class MainWindowSourceRemovalTests
         Assert.DoesNotContain(privatePath, status.AlertMessage, StringComparison.Ordinal);
         Assert.NotEmpty(windowService.Message);
         Assert.DoesNotContain(privatePath, windowService.Message, StringComparison.Ordinal);
+    }
+
+    [AvaloniaFact]
+    public async Task AddUrlSource_DoesNotPersistAnInvalidDownload()
+    {
+        var store = new MutablePlaylistSourceStore();
+        var windows = new ConfirmationWindowService(confirmResult: false)
+        {
+            UrlSource = new PlaylistSourceInput("Empty", new Uri("https://example.test/empty"), true),
+        };
+        var service = new SourceAwarePlaylistService { FailEveryLoad = true };
+        using var viewModel = new MainWindowViewModel(service, store, new NoOpPlaybackService(),
+            new EmptyEpgSourceManager(), windows, new RecordingAccessibleStatusService(), new FocusCoordinator());
+        await viewModel.AddUrlSourceCommand.ExecuteAsync(null);
+
+        Assert.Single(service.LoadedSourceIds);
+        Assert.Empty(viewModel.Sources);
+        Assert.Empty(await store.GetAllAsync(TestContext.Current.CancellationToken));
+        Assert.NotEmpty(windows.Message);
     }
 
     [AvaloniaFact]
@@ -545,6 +594,7 @@ public sealed class MainWindowSourceRemovalTests
     private sealed class SourceAwarePlaylistService(PlaylistSourceId? failingSourceId = null) : IPlaylistService
     {
         public List<PlaylistSourceId> LoadedSourceIds { get; } = [];
+        public bool FailEveryLoad { get; init; }
 
         public Action<PlaylistSource>? LoadAction { get; init; }
 
@@ -554,7 +604,7 @@ public sealed class MainWindowSourceRemovalTests
         {
             LoadedSourceIds.Add(source.Id);
             LoadAction?.Invoke(source);
-            if (failingSourceId == source.Id)
+            if (FailEveryLoad || failingSourceId == source.Id)
             {
                 return Task.FromResult(PlaylistLoadResult.Failure(new PlaylistLoadError(
                     PlaylistLoadErrorCode.InvalidSource,

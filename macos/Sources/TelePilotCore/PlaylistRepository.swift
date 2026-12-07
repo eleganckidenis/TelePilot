@@ -153,7 +153,7 @@ public actor PlaylistRepository {
         guard url.isFileURL else { throw TelePilotError.invalidURL }
         let data = try readFile(url)
         let source = PlaylistSource(name: url.deletingPathExtension().lastPathComponent)
-        let playlist = try M3UParser.parse(data, sourceID: source.id, baseURL: url)
+        let playlist = try validatedPlaylist(data, sourceID: source.id, baseURL: url)
         try Task.checkCancellation()
         try insert(source, payload: Payload(originalURL: url, remote: false, data: data))
         return (source, playlist)
@@ -164,7 +164,7 @@ public actor PlaylistRepository {
     package func importURL(_ url: URL, name: String) async throws -> (source: PlaylistSource, playlist: Playlist) {
         let response = try await HTTPDataLoader.loadResponse(url)
         let source = PlaylistSource(name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Playlista" : name)
-        let playlist = try M3UParser.parse(response.data, sourceID: source.id, baseURL: response.url)
+        let playlist = try validatedPlaylist(response.data, sourceID: source.id, baseURL: response.url)
         try Task.checkCancellation()
         try insert(source, payload: Payload(originalURL: url, remote: true, data: response.data, resolvedURL: response.url))
         return (source, playlist)
@@ -200,10 +200,16 @@ public actor PlaylistRepository {
         guard items.contains(where: { $0.id == source.id }) else { throw TelePilotError.sourceUnavailable }
         let changed = previousResolvedURL != payload.resolvedURL || previousData != payload.data
         if !changed, let cached { return (cached, false) }
-        let playlist = try M3UParser.parse(payload.data, sourceID: source.id, baseURL: payload.baseURL)
+        let playlist = try validatedPlaylist(payload.data, sourceID: source.id, baseURL: payload.baseURL)
         try Task.checkCancellation()
         if changed { try writePayload(payload, id: source.id) }
         return (playlist, true)
+    }
+    private func validatedPlaylist(_ data: Data, sourceID: UUID, baseURL: URL) throws -> Playlist {
+        let result = try M3UParser.parse(data, sourceID: sourceID, baseURL: baseURL)
+        // A truncated file or an empty HTTP response must not replace a working copy.
+        guard !result.channels.isEmpty else { throw TelePilotError.invalidPlaylist }
+        return result
     }
     public func remove(_ id: UUID) throws {
         if items.contains(where: { $0.id == id }) {

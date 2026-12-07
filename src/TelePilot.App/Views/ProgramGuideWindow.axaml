@@ -93,7 +93,7 @@
     <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8">
       <controls:AccessibleSearchBox
           x:Name="ProgramSearchBox"
-          Text="{Binding SearchText, Mode=OneWayToSource}"
+          Text="{Binding SearchText, Mode=TwoWay}"
           Watermark="{x:Static loc:ViewText.ProgramTitle}"
           automation:AutomationProperties.Name="{x:Static loc:ViewText.SearchProgramsByTitle}"
           automation:AutomationProperties.AutomationId="program-guide-search" />

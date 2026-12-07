@@ -8,7 +8,7 @@ internal static partial class HlsVariantResolver
 {
     internal const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36";
     internal const string Accept = "application/x-mpegURL,application/vnd.apple.mpegurl,application/json,text/plain,*/*";
-    internal sealed record Variant(Uri Uri, double? Mbps);
+    internal sealed record Variant(Uri Uri, double? Mbps, bool RequiresMaster = false);
     [GeneratedRegex("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)", RegexOptions.CultureInvariant)]
     private static partial Regex Attributes();
     internal static IReadOnlyList<Variant> Parse(string text, Uri baseUri)
@@ -23,11 +23,16 @@ internal static partial class HlsVariantResolver
                 attributes[match.Groups[1].Value] = match.Groups[2].Value.Trim('"');
             var raw = attributes.GetValueOrDefault("AVERAGE-BANDWIDTH") ?? attributes.GetValueOrDefault("BANDWIDTH");
             double? mbps = double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var bandwidth) && double.IsFinite(bandwidth) && bandwidth > 0 ? bandwidth / 1_000_000 : null;
+            // A media playlist alone cannot describe the master's alternate
+            // renditions. Opening it directly can silently discard all audio.
+            var requiresMaster = attributes.ContainsKey("AUDIO") || attributes.ContainsKey("VIDEO")
+                || attributes.ContainsKey("SUBTITLES")
+                || attributes.TryGetValue("CLOSED-CAPTIONS", out var captions) && captions != "NONE";
             for (var j = i + 1; j < lines.Length; j++)
             {
                 if (lines[j].StartsWith("#EXT-X-STREAM-INF", StringComparison.Ordinal)) break;
                 if (lines[j].Length == 0 || lines[j][0] == '#') continue;
-                if (Uri.TryCreate(baseUri, lines[j], out var uri) && uri.Scheme is "http" or "https") result.Add(new(uri, mbps));
+                if (Uri.TryCreate(baseUri, lines[j], out var uri) && IsRemote(uri)) result.Add(new(uri, mbps, requiresMaster));
                 break;
             }
         }
@@ -35,9 +40,14 @@ internal static partial class HlsVariantResolver
     }
     internal static Uri? Select(IReadOnlyList<Variant> variants, double cap)
     {
-        var known = variants.Where(v => v.Mbps is > 0).ToArray();
-        return known.Where(v => v.Mbps <= cap).MaxBy(v => v.Mbps)?.Uri ?? known.MinBy(v => v.Mbps)?.Uri;
+        var known = variants.Where(v => v.Mbps is > 0 && IsRemote(v.Uri)).ToArray();
+        var selected = known.Where(v => v.Mbps <= cap).MaxBy(v => v.Mbps) ?? known.MinBy(v => v.Mbps);
+        return selected is { RequiresMaster: false } ? selected.Uri : null;
     }
+
+    private static bool IsRemote(Uri uri) =>
+        uri.IsAbsoluteUri && uri.Scheme is "http" or "https" && uri.Host.Length > 0;
+
     internal static async Task<Uri> ResolveAsync(Uri uri, double cap, CancellationToken cancellationToken)
     {
         if (cap <= 0 || uri.Scheme is not ("http" or "https") ||

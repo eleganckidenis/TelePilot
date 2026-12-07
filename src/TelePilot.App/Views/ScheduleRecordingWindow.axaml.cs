@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -8,6 +9,8 @@ namespace TelePilot.App.Views;
 
 public sealed partial class ScheduleRecordingWindow : Window
 {
+    private ScheduleRecordingViewModel? scheduleViewModel;
+
     public ScheduleRecordingWindow()
     {
         InitializeComponent();
@@ -23,6 +26,18 @@ public sealed partial class ScheduleRecordingWindow : Window
         EndTimeBox.NextTabTarget = ModePicker;
         ModePicker.PreviousTabTarget = EndTimeBox;
         ModePicker.NextTabTarget = CancelButton;
+        AudioTrackPicker.PreviousTabTarget = ModePicker;
+        AudioTrackPicker.NextTabTarget = CancelButton;
+        RetryAudioTracksButton.Click += (_, _) => ModePicker.FocusSelector();
+        DataContextChanged += OnScheduleDataContextChanged;
+        Closed += (_, _) =>
+        {
+            if (scheduleViewModel is not null)
+            {
+                scheduleViewModel.PropertyChanged -= OnSchedulePropertyChanged;
+                scheduleViewModel.CancelAudioTrackDiscovery();
+            }
+        };
         SaveButton.AddHandler(
             InputElement.KeyDownEvent,
             OnSaveButtonKeyDown,
@@ -34,6 +49,36 @@ public sealed partial class ScheduleRecordingWindow : Window
             RoutingStrategies.Tunnel,
             handledEventsToo: true);
         Opened += (_, _) => ChannelPicker.FocusSelector();
+    }
+
+    private void OnScheduleDataContextChanged(object? sender, EventArgs e)
+    {
+        if (scheduleViewModel is not null)
+            scheduleViewModel.PropertyChanged -= OnSchedulePropertyChanged;
+        scheduleViewModel = DataContext as ScheduleRecordingViewModel;
+        if (scheduleViewModel is not null)
+            scheduleViewModel.PropertyChanged += OnSchedulePropertyChanged;
+        UpdateAudioTrackTabTarget();
+    }
+
+    private void OnSchedulePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(ScheduleRecordingViewModel.IsAudioOnly)
+            or nameof(ScheduleRecordingViewModel.HasAudioTracks)
+            or nameof(ScheduleRecordingViewModel.CanRetryAudioTrackDiscovery))
+        {
+            UpdateAudioTrackTabTarget();
+        }
+    }
+
+    private void UpdateAudioTrackTabTarget()
+    {
+        ModePicker.NextTabTarget = scheduleViewModel switch
+        {
+            { IsAudioOnly: true, HasAudioTracks: true } => AudioTrackPicker,
+            { CanRetryAudioTrackDiscovery: true } => RetryAudioTracksButton,
+            _ => CancelButton,
+        };
     }
 
     private void OnSaveButtonKeyDown(object? sender, KeyEventArgs e)

@@ -56,6 +56,14 @@ public sealed partial class FfmpegRecordingService : IAsyncDisposable
             try
             {
                 Report(RecordingState.Preparing, T("Przygotowywanie nagrywania.", "Preparing recording."));
+                if (request.Mode == RecordingMode.AudioOnly && request.SelectedAudioTrack is { } selectedTrack)
+                {
+                    var tracks = await FfmpegAudioProbe.DiscoverAsync(ffmpegPath, request.InputUri, cancellationToken)
+                        .ConfigureAwait(false);
+                    request = request with { SelectedAudioTrack = FfmpegAudioProbe.Resolve(selectedTrack, tracks) };
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
                 Directory.CreateDirectory(request.OutputDirectory);
                 var baseName = SafeFileNameGenerator.CreateBaseName(request);
                 _outputPath = CreateUniquePath(request.OutputDirectory, baseName, SafeFileNameGenerator.GetExtension(request));

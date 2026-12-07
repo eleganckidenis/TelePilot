@@ -126,22 +126,26 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Volatile.Write(ref _sources, []);
-            Volatile.Write(ref _snapshot, null);
-            Volatile.Write(ref _status, new EpgServiceStatus(EpgServiceState.Empty));
-
+            IEpgDataSource[] previousSources = Volatile.Read(ref _sources);
             IEpgDataSource[] resolvedSources;
             try
             {
-                resolvedSources = ResolveSources(sources, baseUri);
+                resolvedSources = ResolveSources(sources, baseUri, previousSources);
             }
             catch (Exception)
             {
+                Volatile.Write(ref _snapshot, null);
+                Volatile.Write(ref _sources, []);
                 SetFailedStatus("EPG source configuration failed.");
                 throw;
             }
 
-            Volatile.Write(ref _sources, resolvedSources);
+            if (resolvedSources.Length == 0 ||
+                !previousSources.SequenceEqual(resolvedSources, ReferenceEqualityComparer.Instance))
+            {
+                ApplySourceConfiguration(resolvedSources, cancellationToken);
+            }
+
             if (resolvedSources.Length > 0)
             {
                 await RefreshCoreAsync(resolvedSources, Status, cancellationToken).ConfigureAwait(false);
@@ -321,7 +325,7 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
                 {
                     failures.Add(new SourceFailure(source.Description, exception.GetType().Name));
                     // A healthy sibling feed should not erase a failed feed's
-                    // last good guide. The cache is scoped to this source set.
+                    // last good guide. Only configured sources have cached documents.
                     if (previousSnapshot?.Documents.TryGetValue(source, out var cached) == true)
                     {
                         documents.Add(new SourceDocument(source, cached));
@@ -388,8 +392,38 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
             new EpgServiceStatus(EpgServiceState.Failed, failedMetadata, safeError));
     }
 
-    private IEpgDataSource[] ResolveSources(IEnumerable<string> sources, Uri? baseUri)
+    private void ApplySourceConfiguration(IEpgDataSource[] sources, CancellationToken cancellationToken)
     {
+        var previousSnapshot = Volatile.Read(ref _snapshot);
+        List<SourceDocument> retained = [];
+        foreach (var source in sources)
+        {
+            if (previousSnapshot?.Documents.TryGetValue(source, out var document) == true)
+            {
+                retained.Add(new SourceDocument(source, document));
+            }
+        }
+
+        EpgSnapshot? snapshot = retained.Count == 0
+            ? null
+            : new EpgSnapshot(MergeDocuments(retained, []), retained, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        Volatile.Write(ref _snapshot, snapshot);
+        Volatile.Write(ref _sources, sources);
+        Volatile.Write(ref _status, new EpgServiceStatus(snapshot is null ? EpgServiceState.Empty : EpgServiceState.Ready));
+    }
+
+    private IEpgDataSource[] ResolveSources(IEnumerable<string> sources, Uri? baseUri, IEpgDataSource[] previousSources)
+    {
+        Dictionary<string, IEpgDataSource> previousByLocation = new(StringComparer.Ordinal);
+        foreach (var previous in previousSources)
+        {
+            if (GetSourceLocation(previous) is { } location)
+            {
+                previousByLocation.TryAdd(location, previous);
+            }
+        }
+
         List<IEpgDataSource> resolved = [];
         HashSet<string> seen = new(StringComparer.Ordinal);
         foreach (string? source in sources)
@@ -399,15 +433,22 @@ public sealed class XmlTvEpgService : IEpgSourceManager, IDisposable
                 continue;
             }
 
-            string value = source.Trim();
-            if (seen.Add(value))
+            var candidate = ResolveSource(source.Trim(), baseUri);
+            if (GetSourceLocation(candidate) is { } location && seen.Add(location))
             {
-                resolved.Add(ResolveSource(value, baseUri));
+                resolved.Add(previousByLocation.GetValueOrDefault(location, candidate));
             }
         }
 
         return [.. resolved];
     }
+
+    private static string? GetSourceLocation(IEpgDataSource source) => source switch
+    {
+        FileEpgDataSource file => file.FullPath,
+        HttpEpgDataSource http => http.Location.AbsoluteUri,
+        _ => null,
+    };
 
     private IEpgDataSource ResolveSource(string source, Uri? baseUri)
     {

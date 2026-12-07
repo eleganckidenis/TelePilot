@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using Avalonia.Automation;
 using Avalonia.Automation.Peers;
@@ -26,6 +27,27 @@ namespace TelePilot.Tests.App;
 
 public sealed class MainWindowSectionsTests
 {
+    [AvaloniaFact]
+    public async Task PlayFavorite_LoadsReorderedSourceAndPlaysTheSavedVariantOnFirstTry()
+    {
+        using var fixture = new Fixture();
+        await fixture.ViewModel.InitializeAsync();
+        var saved = fixture.SecondChannel;
+        var wrong = new Channel(saved.Id, saved.PlaylistSourceId, "Other", "https://example.invalid/other", tvgId: "one");
+        var wanted = new Channel(ChannelId.New(), saved.PlaylistSourceId, saved.Name,
+            "https://example.invalid/new", tvgId: "one", groupTitle: saved.GroupTitle);
+        fixture.Playlists.NextLoad = Task.FromResult(PlaylistLoadResult.Success(
+            new PlaylistParseResult(new PlaylistHeader(), [wrong, wanted], [], "UTF-8", 0)));
+
+        await fixture.ViewModel.PlayFavoriteAsync(saved.PlaylistSourceId.Value, saved.Id.Value);
+
+        Assert.Same(wanted, Assert.Single(fixture.Playback.PlayedChannels));
+        Assert.Contains(fixture.Store.Settings.Favorites, item => item.ChannelId == wanted.Id.Value);
+        Assert.DoesNotContain(fixture.Store.Settings.Favorites, item => item.ChannelId == wrong.Id.Value);
+        Assert.Equal(3, fixture.Store.Settings.Favorites.Count);
+        Assert.Equal("https://epg.example.test/guide.xml", fixture.Store.Settings.ExternalEpgUrl);
+    }
+
     [AvaloniaFact]
     public async Task SectionToolbars_PlaylistActionsAreAbsentAndSearchNamesMatchTabs()
     {
@@ -727,6 +749,68 @@ public sealed class MainWindowSectionsTests
     }
 
     [AvaloniaFact]
+    public async Task EnglishSearchFavoritesProgramAndSubtitleDialogUseEnglishNames()
+    {
+        var previous = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("en-US");
+            using var fixture = new Fixture();
+            var model = fixture.ViewModel;
+            await model.InitializeAsync();
+            Assert.Equal("Name, group or ID", model.SearchWatermark);
+            model.SelectedSectionIndex = 1;
+            Assert.Equal("Search favorites", model.SearchAccessibleName);
+            Assert.Contains(", favorite,", model.Channels[0].AccessibleName, StringComparison.Ordinal);
+            var programme = new ProgramItemViewModel("test", DateTimeOffset.Now, null, "News", "", null, null, null, true);
+            Assert.EndsWith(", now", programme.AccessibleName, StringComparison.Ordinal);
+            await model.OpenSubtitleTracksCommand.ExecuteAsync(null);
+            Assert.Equal("Subtitles", Assert.Single(fixture.Windows.Messages));
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = previous;
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData("pl-PL", "Wszystkie grupy", "Bez grupy", "grupa z playlisty")]
+    [InlineData("en-US", "All groups", "No group", "playlist group")]
+    public async Task GroupFilterDistinguishesReservedNamesAndRealPlaylistGroups(
+        string culture, string all, string ungrouped, string suffix)
+    {
+        var previous = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(culture);
+            using var fixture = new Fixture();
+            var model = fixture.ViewModel;
+            Channel Item(string name, string? group) =>
+                new(ChannelId.New(), fixture.FirstSource.Id, name, "https://stream.example.test/a", groupTitle: group);
+            fixture.Playlists.NextLoad = Task.FromResult(PlaylistLoadResult.Success(new PlaylistParseResult(
+                new PlaylistHeader(), [Item("A", all), Item("B", ungrouped), Item("C", null), Item("D", $"{all} ({suffix})")],
+                [], "UTF-8", 0)));
+            await model.InitializeAsync();
+            Assert.Equal(5, model.Groups.Distinct().Count());
+            Assert.Equal(4, model.Channels.Count);
+            model.SelectedGroup = ungrouped;
+            Assert.Equal("C", Assert.Single(model.Channels).Name);
+            model.SelectedGroup = $"{ungrouped} ({suffix})";
+            Assert.Equal("B", Assert.Single(model.Channels).Name);
+            model.SelectedGroup = $"{all} ({suffix})";
+            Assert.Equal("D", Assert.Single(model.Channels).Name);
+            model.SelectedGroup = $"{all} ({suffix}) 2";
+            Assert.Equal("A", Assert.Single(model.Channels).Name);
+            model.SelectedGroup = all;
+            Assert.Equal(4, model.Channels.Count);
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = previous;
+        }
+    }
+
+    [AvaloniaFact]
     public async Task PlaylistRefresh_PreservesGroupAndSelectedRowUntilTheGroupDisappears()
     {
         using var fixture = new Fixture();
@@ -783,6 +867,61 @@ public sealed class MainWindowSectionsTests
         Assert.Empty(model.Channels);
         model.SelectedSectionIndex = 1;
         Assert.Equal("Kanał B", Assert.Single(model.Channels).Name);
+    }
+
+    [AvaloniaFact]
+    public async Task StopDuringFavoriteSourceLoadDoesNotStartPlaybackOrReportMissingChannel()
+    {
+        using var fixture = new Fixture();
+        var model = fixture.ViewModel;
+        await model.InitializeAsync();
+        var pending = new TaskCompletionSource<PlaylistLoadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Playlists.NextLoad = pending.Task;
+        var play = model.PlayFavoriteAsync(fixture.SecondSource.Id.Value, fixture.SecondChannel.Id.Value);
+        Assert.True(model.IsLoading);
+        await model.StopCommand.ExecuteAsync(null);
+        pending.SetResult(PlaylistLoadResult.Success(new PlaylistParseResult(
+            new PlaylistHeader(), [fixture.SecondChannel], [], "UTF-8", 0)));
+        await play;
+        Dispatcher.UIThread.RunJobs();
+        Assert.False(model.IsLoading);
+        Assert.False(model.IsPlayerViewVisible);
+        Assert.Empty(fixture.Playback.PlayedChannels);
+        Assert.Empty(fixture.Windows.Messages);
+        Assert.Equal(fixture.FirstSource.Id, model.SelectedSource!.Source.Id);
+        Assert.Contains(model.Channels, item => item.Id == fixture.FirstChannel.Id.ToString());
+    }
+
+    [AvaloniaFact]
+    public async Task NewFavoriteFromCurrentSourceSupersedesDelayedSourceLoad()
+    {
+        using var fixture = new Fixture();
+        var model = fixture.ViewModel;
+        await model.InitializeAsync();
+        var pending = new TaskCompletionSource<PlaylistLoadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Playlists.NextLoad = pending.Task;
+        var stalePlay = model.PlayFavoriteAsync(fixture.SecondSource.Id.Value, fixture.SecondChannel.Id.Value);
+        await model.PlayFavoriteAsync(fixture.FirstSource.Id.Value, fixture.FirstChannel.Id.Value);
+        pending.SetResult(PlaylistLoadResult.Success(new PlaylistParseResult(
+            new PlaylistHeader(), [fixture.SecondChannel], [], "UTF-8", 0)));
+        await stalePlay;
+        Assert.Same(fixture.FirstChannel, Assert.Single(fixture.Playback.PlayedChannels));
+        Assert.Equal(fixture.FirstSource.Id, model.SelectedSource!.Source.Id);
+        Assert.Empty(fixture.Windows.Messages);
+    }
+
+    [AvaloniaFact]
+    public async Task FailedFavoriteSourceLoadReportsOnlyTheLoadError()
+    {
+        using var fixture = new Fixture();
+        var model = fixture.ViewModel;
+        await model.InitializeAsync();
+        fixture.Playlists.NextLoad = Task.FromResult(PlaylistLoadResult.Failure(
+            new PlaylistLoadError(PlaylistLoadErrorCode.NetworkFailure, "Synthetic network failure")));
+        await model.PlayFavoriteAsync(fixture.SecondSource.Id.Value, fixture.SecondChannel.Id.Value);
+        Assert.Empty(fixture.Playback.PlayedChannels);
+        Assert.Equal(fixture.FirstSource.Id, model.SelectedSource!.Source.Id);
+        Assert.Contains(fixture.SecondSource.Name, Assert.Single(fixture.Windows.Messages), StringComparison.Ordinal);
     }
 
     [AvaloniaFact]
@@ -1198,9 +1337,15 @@ public sealed class MainWindowSectionsTests
     private sealed class PlaylistService(IReadOnlyDictionary<PlaylistSourceId, IReadOnlyList<Channel>> channels) : IPlaylistService
     {
         public List<PlaylistSourceId> LoadedSources { get; } = [];
+        public Task<PlaylistLoadResult>? NextLoad { get; set; }
         public Task<PlaylistLoadResult> LoadAsync(PlaylistSource source, CancellationToken cancellationToken = default)
         {
             LoadedSources.Add(source.Id);
+            if (NextLoad is { } pending)
+            {
+                NextLoad = null;
+                return pending;
+            }
             return Task.FromResult(PlaylistLoadResult.Success(new PlaylistParseResult(new PlaylistHeader(), channels[source.Id], [], "UTF-8", 0)));
         }
     }

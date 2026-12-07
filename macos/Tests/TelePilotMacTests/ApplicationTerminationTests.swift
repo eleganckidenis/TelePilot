@@ -1,7 +1,26 @@
+import Foundation
 import Testing
 @testable import TelePilotMac
 
 @MainActor struct ApplicationTerminationTests {
+    @Test func profileLockDistinguishesAnActiveInstanceFromAnInaccessibleLockFile() throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: directory) }
+        let lockFile = directory.appendingPathComponent("instance.lock")
+        try files.createDirectory(at: lockFile, withIntermediateDirectories: false)
+        #expect(throws: ProfileLock.Failure.unavailable) { try ProfileLock(directory: directory) }
+        try files.removeItem(at: lockFile)
+        do {
+            let first = try ProfileLock(directory: directory)
+            _ = withExtendedLifetime(first) {
+                #expect(throws: ProfileLock.Failure.inUse) { try ProfileLock(directory: directory) }
+            }
+        }
+        _ = try ProfileLock(directory: directory)
+    }
+
     @Test func repeatedQuitWaitsForTheOriginalShutdown() async {
         let termination = ApplicationTermination()
         var continuation: CheckedContinuation<Bool, Never>?

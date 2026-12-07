@@ -209,7 +209,7 @@
             <Label x:Name="ChannelSearchLabel" Classes="field-label" Content="{Binding SearchLabel}" Target="SearchBox" />
             <controls:AccessibleSearchBox
                 x:Name="SearchBox"
-                Text="{Binding SearchText, Mode=OneWayToSource}"
+                Text="{Binding SearchText, Mode=TwoWay}"
                 Watermark="{Binding SearchWatermark}"
                 automation:AutomationProperties.Name="{Binding SearchAccessibleName}"
                 automation:AutomationProperties.HelpText="{Binding SearchHelpText}"

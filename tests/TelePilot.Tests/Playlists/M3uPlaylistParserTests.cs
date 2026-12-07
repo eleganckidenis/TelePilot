@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using TelePilot.Core.CatchUp;
 using TelePilot.Core.Models;
@@ -11,6 +12,42 @@ public sealed class M3uPlaylistParserTests
         Guid.Parse("12345678-1234-1234-1234-123456789abc"));
 
     private readonly M3uPlaylistParser _parser = new();
+
+    [Theory]
+    [InlineData("<!DOCTYPE HTML>")]
+    [InlineData("<html lang=\"en\">")]
+    [InlineData("<?xml version=\"1.0\"?>")]
+    public void Parse_MarkupDocumentIsNotTreatedAsHeaderlessPlaylist(string openingLine)
+    {
+        var context = new PlaylistParseContext(SourceId, new Uri("https://origin.example.invalid/lists/main.m3u"));
+        var result = _parser.Parse($"\n{openingLine}\nAccount login\n</html>", context);
+
+        Assert.Empty(result.Channels);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == PlaylistDiagnosticCode.MissingExtendedHeader);
+        Assert.Single(_parser.Parse("stream.ts", context).Channels);
+    }
+
+    [Theory]
+    [InlineData("en-US", "Channel 1")]
+    [InlineData("pl-PL", "Kanał 1")]
+    public void Parse_GeneratedNameIsLocalizedButUsesStablePolishIdentity(string culture, string displayName)
+    {
+        var originalCulture = CultureInfo.CurrentUICulture;
+        CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(culture);
+        try
+        {
+            var context = new PlaylistParseContext(SourceId, new Uri("https://origin.example.invalid/lists/main.m3u"));
+            var generated = Assert.Single(_parser.Parse("#EXTM3U\nstream.ts", context).Channels);
+            var explicitlyNamed = Assert.Single(_parser.Parse("#EXTM3U\n#EXTINF:-1,Kanał 1\nstream.ts", context).Channels);
+
+            Assert.Equal(displayName, generated.Name);
+            Assert.Equal(explicitlyNamed.Id, generated.Id);
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = originalCulture;
+        }
+    }
 
     [Theory]
     [InlineData("catchup", "catchup", "")]
@@ -365,6 +402,50 @@ public sealed class M3uPlaylistParserTests
         Assert.Equal($"{scheme}://images.example.invalid/logo.png", result.Channels[0].LogoUrl);
         Assert.Equal($"{scheme}://media.example.invalid/live.ts?variant=1#main", result.Channels[0].StreamUrl);
         Assert.Equal($"{scheme}://origin.example.invalid/radio/live.ts", result.Channels[1].StreamUrl);
+    }
+
+    [Theory]
+    [InlineData("file:///local/guide.xml")]
+    [InlineData("FILE://storage.example.invalid/share/guide.xml")]
+    [InlineData(@"C:\fixtures\guide.xml")]
+    [InlineData(@"\\storage.example.invalid\share\guide.xml")]
+    [InlineData("smb://storage.example.invalid/share/guide.xml")]
+    public void Parse_WebPlaylistSkipsLocalGuideAndChannelLocations(string location)
+    {
+        var text = $$"""
+            #EXTM3U x-tvg-url="{{location}};/guide.xml"
+            #EXTINF:-1,Local file
+            {{location}}
+            #EXTINF:-1 tvg-logo="{{location}}",Network stream
+            rtsp://media.example.invalid/live
+            """;
+        var context = new PlaylistParseContext(SourceId, new Uri("https://origin.example.invalid/lists/main.m3u"));
+
+        var result = _parser.Parse(text, context);
+
+        Assert.Equal("https://origin.example.invalid/guide.xml", Assert.Single(result.Header.EpgUrls));
+        var channel = Assert.Single(result.Channels);
+        Assert.Equal("rtsp://media.example.invalid/live", channel.StreamUrl);
+        Assert.Null(channel.LogoUrl);
+        Assert.Equal(1, result.SkippedEntryCount);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == PlaylistDiagnosticCode.InvalidEpgUrl);
+    }
+
+    [Fact]
+    public void Parse_LocalPlaylistRetainsLocalGuideAndRelativeStream()
+    {
+        const string text = """
+            #EXTM3U x-tvg-url="file:///C:/fixtures/guide.xml;guide.xml"
+            #EXTINF:-1,Local stream
+            stream.ts
+            """;
+        var context = new PlaylistParseContext(SourceId, new Uri("file:///C:/playlists/main.m3u"));
+
+        var result = _parser.Parse(text, context);
+
+        Assert.Equal(["file:///C:/fixtures/guide.xml", "file:///C:/playlists/guide.xml"], result.Header.EpgUrls);
+        Assert.Equal("file:///C:/playlists/stream.ts", Assert.Single(result.Channels).StreamUrl);
+        Assert.Empty(result.Diagnostics);
     }
 
     [Theory]

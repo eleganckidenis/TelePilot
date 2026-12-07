@@ -182,7 +182,7 @@ public sealed class FfmpegLocator : IFfmpegLocator
         }
     }
 
-    private static async Task ObserveStoppedProbeAsync(Task probe)
+    internal static async Task ObserveStoppedProbeAsync(Task probe)
     {
         try
         {
@@ -213,7 +213,7 @@ public sealed class FfmpegLocator : IFfmpegLocator
         return description.ToString().TrimEnd('\r');
     }
 
-    private static async Task StopProbeAsync(Process process)
+    internal static async Task StopProbeAsync(Process process)
     {
         try
         {

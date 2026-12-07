@@ -4,6 +4,7 @@ public enum HLSVariant {
     public struct Variant: Sendable, Equatable {
         public let url: URL
         public let mbps: Double?
+        let requiresMaster: Bool
     }
 
     public static func parse(_ manifest: String, baseURL: URL) -> [Variant] {
@@ -19,11 +20,15 @@ public enum HLSVariant {
             }
             let bitrate = (attributes["AVERAGE-BANDWIDTH"] ?? attributes["BANDWIDTH"]).flatMap(Double.init)
             let mbps = bitrate.flatMap { $0.isFinite && $0 > 0 ? $0 / 1_000_000 : nil }
+            // A direct media playlist cannot resolve groups declared by its master.
+            let requiresMaster = ["AUDIO", "VIDEO", "SUBTITLES"].contains { attributes[$0] != nil }
             for candidate in lines.dropFirst(index + 1) {
                 if candidate.hasPrefix("#EXT-X-STREAM-INF") { break }
                 if candidate.isEmpty || candidate.hasPrefix("#") { continue }
-                if let url = URL(string: candidate, relativeTo: baseURL)?.absoluteURL, ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "") {
-                    result.append(Variant(url: url, mbps: mbps))
+                if let url = URL(string: candidate, relativeTo: baseURL)?.absoluteURL,
+                   (baseURL.isFileURL && url.isFileURL) ||
+                    (["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.host?.isEmpty == false) {
+                    result.append(Variant(url: url, mbps: mbps, requiresMaster: requiresMaster))
                 }
                 break
             }
@@ -33,7 +38,8 @@ public enum HLSVariant {
 
     public static func select(_ variants: [Variant], cap: Double) -> Variant? {
         let known = variants.filter { ($0.mbps ?? 0) > 0 }
-        return known.filter { $0.mbps! <= cap }.max { $0.mbps! < $1.mbps! } ?? known.min { $0.mbps! < $1.mbps! }
+        let selected = known.filter { $0.mbps! <= cap }.max { $0.mbps! < $1.mbps! } ?? known.min { $0.mbps! < $1.mbps! }
+        return selected?.requiresMaster == true ? nil : selected
     }
 
     public static func resolve(_ url: URL, cap: Double) async -> URL {

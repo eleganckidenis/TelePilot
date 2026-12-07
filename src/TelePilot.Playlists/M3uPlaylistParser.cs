@@ -71,6 +71,16 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
             if (!inspectedFirstContentLine)
             {
                 inspectedFirstContentLine = true;
+                if (StartsWithMarkupDocument(line))
+                {
+                    diagnostics.Add(new PlaylistDiagnostic(
+                        PlaylistDiagnosticCode.MissingExtendedHeader,
+                        PlaylistDiagnosticSeverity.Warning,
+                        lineNumber,
+                        T("Otrzymano dokument HTML lub XML zamiast playlisty.", "Received an HTML or XML document in place of a playlist.")));
+                    break;
+                }
+
                 if (!line.StartsWith(ExtM3u, StringComparison.OrdinalIgnoreCase))
                 {
                     diagnostics.Add(new PlaylistDiagnostic(
@@ -227,6 +237,17 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
             decoding.EncodingName,
             skippedEntries);
     }
+
+    private static bool StartsWithMarkupDocument(ReadOnlySpan<char> line)
+    {
+        const string doctype = "<!doctype";
+        return StartsWithMarkupToken(line, "<html") || StartsWithMarkupToken(line, "<?xml") ||
+            StartsWithMarkupToken(line, doctype) && StartsWithMarkupToken(line[doctype.Length..].TrimStart(), "html");
+    }
+
+    private static bool StartsWithMarkupToken(ReadOnlySpan<char> line, ReadOnlySpan<char> token) =>
+        line.Length > token.Length && line.StartsWith(token, StringComparison.OrdinalIgnoreCase) &&
+        (char.IsWhiteSpace(line[token.Length]) || line[token.Length] == '>');
 
     private static void ApplyCatchUpDefaults(
         Dictionary<string, string> attributes,
@@ -398,7 +419,7 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
 
             foreach (var candidate in SplitEpgLocations(value))
             {
-                if (TryResolveLocation(candidate, baseUri, out var resolved, out _))
+                if (TryResolveLocation(candidate, baseUri, out var resolved, out _, webOnly: true))
                 {
                     if (!epgUrls.Contains(resolved, StringComparer.Ordinal))
                     {
@@ -431,9 +452,12 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
         entry.Attributes.TryGetValue("group-title", out var groupTitle);
 
         var name = !string.IsNullOrWhiteSpace(entry.Name) ? entry.Name : tvgName?.Trim();
+        var identityName = name;
         if (string.IsNullOrWhiteSpace(name))
         {
-            name = T($"Kanał {generatedNumber.ToString(CultureInfo.InvariantCulture)}", $"Channel {generatedNumber.ToString(CultureInfo.InvariantCulture)}");
+            var ordinal = generatedNumber.ToString(CultureInfo.InvariantCulture);
+            identityName = $"Kanał {ordinal}";
+            name = T(identityName, $"Channel {ordinal}");
             diagnostics.Add(new PlaylistDiagnostic(
                 PlaylistDiagnosticCode.GeneratedChannelName,
                 PlaylistDiagnosticSeverity.Warning,
@@ -441,7 +465,7 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
                 T("Wpis nie zawierał nazwy kanału. Nadano nazwę zastępczą.", "The entry had no channel name. A fallback name was assigned.")));
         }
 
-        var resolvedLogo = logoUrl;
+        string? resolvedLogo = IsWebLocation(context.BaseUri) ? null : logoUrl;
         if (!string.IsNullOrWhiteSpace(logoUrl) &&
             TryResolveLocation(logoUrl, context.BaseUri, out var absoluteLogo, out _))
         {
@@ -452,7 +476,7 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
             ? string.Concat("tvg-id:", tvgId.Trim())
             : string.Concat(
                 "name:",
-                ChannelTextNormalizer.NormalizeForSearch(name),
+                ChannelTextNormalizer.NormalizeForSearch(identityName),
                 "|group:",
                 ChannelTextNormalizer.NormalizeForSearch(groupTitle));
         identityOccurrences.TryGetValue(stableIdentity, out var occurrence);
@@ -474,22 +498,29 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
         string value,
         Uri? baseUri,
         out string resolved,
-        out PlaylistDiagnosticCode failureCode)
+        out PlaylistDiagnosticCode failureCode,
+        bool webOnly = false)
     {
         var trimmed = value.Trim();
-        if (trimmed.Length == 0)
+        var webOrigin = IsWebLocation(baseUri);
+        resolved = string.Empty;
+        failureCode = PlaylistDiagnosticCode.InvalidStreamUrl;
+        if (trimmed.Length == 0 || webOrigin && trimmed[0] == '\\')
         {
-            resolved = string.Empty;
-            failureCode = PlaylistDiagnosticCode.InvalidStreamUrl;
             return false;
         }
 
         // A web playlist can use //host/path to inherit the scheme of its final download URL.
         // Parsing that reference in isolation would interpret it as a Windows network share.
-        var webPath = trimmed[0] == '/' && baseUri is { IsAbsoluteUri: true, Scheme: "http" or "https" };
+        var webPath = trimmed[0] == '/' && webOrigin;
         if (!webPath && Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute) &&
             !string.IsNullOrWhiteSpace(absolute.Scheme))
         {
+            if (webOrigin && !IsAllowedWebReference(absolute, webOnly))
+            {
+                return false;
+            }
+
             resolved = trimmed;
             failureCode = default;
             return true;
@@ -497,7 +528,6 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
 
         if (baseUri is null || !baseUri.IsAbsoluteUri)
         {
-            resolved = string.Empty;
             failureCode = trimmed.Contains("://", StringComparison.Ordinal)
                 ? PlaylistDiagnosticCode.InvalidStreamUrl
                 : PlaylistDiagnosticCode.RelativeUrlWithoutBase;
@@ -510,10 +540,9 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
             return true;
         }
 
-        if (!Uri.TryCreate(baseUri, trimmed, out var combined) || !combined.IsAbsoluteUri)
+        if (!Uri.TryCreate(baseUri, trimmed, out var combined) || !combined.IsAbsoluteUri ||
+            webOrigin && !IsAllowedWebReference(combined, webOnly))
         {
-            resolved = string.Empty;
-            failureCode = PlaylistDiagnosticCode.InvalidStreamUrl;
             return false;
         }
 
@@ -521,6 +550,12 @@ public sealed class M3uPlaylistParser : IM3uPlaylistParser
         failureCode = default;
         return true;
     }
+
+    private static bool IsWebLocation(Uri? uri) =>
+        uri is { IsAbsoluteUri: true, Scheme: "http" or "https" };
+
+    private static bool IsAllowedWebReference(Uri uri, bool webOnly) =>
+        webOnly ? IsWebLocation(uri) : !uri.IsFile && uri.Scheme is not ("smb" or "cifs") && uri.Scheme.Length != 1;
 
     private static bool TryResolveFileLocation(Uri baseUri, string relative, out string resolved)
     {

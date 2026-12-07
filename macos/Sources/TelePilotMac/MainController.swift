@@ -17,7 +17,7 @@ import TelePilotRecording
     var sources: [PlaylistSource] = []
     var playlists: [UUID: Playlist] = [:]
     var guides: [UUID: TVGuide] = [:]
-    var guideSourceURLs: [UUID: [URL]] = [:]
+    var guideDocuments: [UUID: [URL: TVGuide]] = [:]
     var epgGeneration = 0
     var rows: [Channel] = []
     var playing: Channel?
@@ -138,10 +138,10 @@ import TelePilotRecording
         table.activate = { [weak self] in self?.playSelected() }; table.jump = { [weak self] s in self?.jump(s) }
         table.target = self; table.doubleAction = #selector(playSelected)
         let menu = NSMenu()
-        for (name, action) in [(l("Odtwórz", "Play"), #selector(playSelected)), (l("Dodaj / usuń ulubiony", "Add or Remove Favorite"), #selector(toggleFavorite)), (l("Program telewizyjny…", "TV Guide…"), #selector(showGuide)), (l("Zaplanuj nagranie…", "Schedule Recording…"), #selector(scheduleSelected))] { menu.addItem(menuItem(name, action)) }
+        for (name, action) in [(l("Odtwórz", "Play"), #selector(playSelected)), (l("Dodaj / usuń ulubiony", "Add or Remove Favorite"), #selector(toggleFavorite)), (l("Program telewizyjny…", "TV Guide…"), #selector(showSelectedGuide)), (l("Zaplanuj nagranie…", "Schedule Recording…"), #selector(scheduleTableChannel))] { menu.addItem(menuItem(name, action)) }
         table.menu = menu
         let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.borderType = .bezelBorder
-        let actions = stack([stack([button(l("Odtwórz", "Play"), self, #selector(playSelected)), button(l("Ulubiony: dodaj / usuń", "Add or Remove Favorite"), self, #selector(toggleFavorite))]), stack([button(l("Program TV…", "TV Guide…"), self, #selector(showGuide)), button(l("Zarządzaj ulubionymi…", "Manage Favorites…"), self, #selector(manageFavorites))])], vertical: true)
+        let actions = stack([stack([button(l("Odtwórz", "Play"), self, #selector(playSelected)), button(l("Ulubiony: dodaj / usuń", "Add or Remove Favorite"), self, #selector(toggleFavorite))]), stack([button(l("Program TV…", "TV Guide…"), self, #selector(showSelectedGuide)), button(l("Zarządzaj ulubionymi…", "Manage Favorites…"), self, #selector(manageFavorites))])], vertical: true)
         libraryPanel = stack([filterRow, scroll, actions], vertical: true)
         scroll.widthAnchor.constraint(equalTo: libraryPanel.widthAnchor).isActive = true
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 200).isActive = true
@@ -237,7 +237,7 @@ import TelePilotRecording
             do {
                 let update = try await repository.refresh(source, reusing: playlists[source.id])
                 guard update.changed else { continue }
-                playlists[source.id] = update.playlist
+                applyRefreshedPlaylist(update.playlist, source: source.id)
                 if source.id == self.selectedSource?.id {
                     libraryDidChange()
                     needsLibraryUpdate = false
@@ -298,10 +298,21 @@ import TelePilotRecording
     @objc func filterChanged() { applyFilter() }
     func controlTextDidChange(_ obj: Notification) {
         filterTask?.cancel(); filterTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250)); guard !Task.isCancelled else { return }; self?.applyFilter()
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            self?.filterTask = nil
+            self?.applyFilter()
         }
     }
+    func controlTextDidEndEditing(_ obj: Notification) {
+        if filterTask != nil { applyFilter() }
+    }
+    func tableActionChannel() -> Channel? {
+        if filterTask != nil { applyFilter() }
+        return selectedChannel
+    }
     func applyFilter() {
+        filterTask?.cancel(); filterTask = nil
         let id = selectedChannel?.id
         let channels = section == 1 ? favoriteChannels : (selectedSource.flatMap { playlists[$0.id]?.channels } ?? [])
         let query = searchKey(search.stringValue)
@@ -316,9 +327,12 @@ import TelePilotRecording
         }
         if preferences.sortOrder == 1 { rows.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending } }
         if preferences.sortOrder == 2 {
-            rows = rows.map { ($0.group + $0.name, $0) }
-                .sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }
-                .map { $0.1 }
+            rows.sort {
+                let groupOrder = $0.group.localizedStandardCompare($1.group)
+                return groupOrder == .orderedSame
+                    ? $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                    : groupOrder == .orderedAscending
+            }
         }
         table.reloadData()
         if !rows.isEmpty { table.selectRowIndexes(IndexSet(integer: rows.firstIndex { $0.id == id } ?? 0), byExtendingSelection: false) }
@@ -358,6 +372,7 @@ import TelePilotRecording
         if video.fillsViewport && !immersive { NSLayoutConstraint.deactivate(fullscreenVideoBounds) }
         tabs.isHidden = playing != nil && !listShown
         libraryPanel.isHidden = section == 2 || !listShown
+        groupPopup.isHidden = section != 0
         archiveBrowser.view.isHidden = section != 2 || !listShown
         playerPanel.isHidden = playing == nil
         for view in playerChrome { view.isHidden = immersive }
@@ -381,7 +396,10 @@ import TelePilotRecording
         listShown.toggle(); updateVisibility()
         window?.makeFirstResponder(listShown ? (section == 2 ? archiveBrowser.channelPopup : table) : playerFocus)
     }
-    @objc func playSelected() { if let selectedChannel { play(selectedChannel) } }
+    @objc func playSelected() { if let channel = tableActionChannel() { play(channel) } }
+    @objc func scheduleTableChannel() {
+        if let channel = tableActionChannel() { scheduleRecording(channel: channel) }
+    }
     func play(_ channel: Channel, url: URL? = nil, programme: Programme? = nil, offset: TimeInterval = 0, preservePause: Bool = false) {
         playbackGeneration += 1; let generation = playbackGeneration
         recoveryTask?.cancel(); recoveryTask = nil; playbackReady = false

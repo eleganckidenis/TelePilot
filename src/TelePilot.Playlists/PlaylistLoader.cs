@@ -81,7 +81,7 @@ public sealed class PlaylistLoader : IPlaylistLoader, IPlaylistService
                 content,
                 new PlaylistParseContext(source.Id, baseUri),
                 cancellationToken);
-            return PlaylistLoadResult.Success(parsed);
+            return ValidatePlaylist(parsed);
         }
         catch (FileNotFoundException)
         {
@@ -163,7 +163,7 @@ public sealed class PlaylistLoader : IPlaylistLoader, IPlaylistService
                 content,
                 new PlaylistParseContext(source.Id, finalUri, declaredEncoding),
                 cancellationToken);
-            return PlaylistLoadResult.Success(parsed);
+            return ValidatePlaylist(parsed);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -205,6 +205,12 @@ public sealed class PlaylistLoader : IPlaylistLoader, IPlaylistService
                 T("Połączenie zostało przerwane podczas pobierania playlisty.", "The connection closed while downloading the playlist."));
         }
     }
+
+    private static PlaylistLoadResult ValidatePlaylist(PlaylistParseResult playlist) =>
+        playlist.Channels.Count > 0
+            ? PlaylistLoadResult.Success(playlist)
+            : Failure(PlaylistLoadErrorCode.InvalidSource,
+                T("Playlista nie zawiera żadnych kanałów.", "The playlist contains no channels."));
 
     private async Task<HttpResponseMessage> SendFollowingRedirectsAsync(
         Uri initialUri,

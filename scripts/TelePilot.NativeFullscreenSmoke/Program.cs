@@ -103,7 +103,7 @@ internal static class Program
         await File.WriteAllTextAsync(source, $"#EXTM3U\n#EXTINF:-1,Square pixels\n{new Uri(square).AbsoluteUri}" +
             $"\n#EXTINF:-1,Anamorphic\n{new Uri(anamorphic).AbsoluteUri}\n", token);
         using var sourceStore = new JsonPlaylistSourceStore(store, new PlaylistPersistencePolicy(new SensitiveDataRedactor()),
-            new ManagedPlaylistFileStore(new ManagedPlaylistFilePolicy(directory)));
+            new ManagedPlaylistFileStore(new ManagedPlaylistFilePolicy(directory), new M3uPlaylistParser()));
         await sourceStore.ImportFileAsync(new LocalPlaylistSourceImport(PlaylistSourceId.New(), "Synthetic playlist", source), token);
         await using var playback = new LibVlcPlaybackService(NullLogger<LibVlcPlaybackService>.Instance);
         playback.StateChanged += (_, _) => Console.WriteLine($"Synthetic playback state: {playback.Current.State}.");

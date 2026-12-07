@@ -62,7 +62,10 @@ import AppKit
                 worker = checking
                 guard let (asset, directory) = try await checking.value else {
                     try Task.checkCancellation()
-                    if userRequested { panel?.finished(l("TelePilot jest aktualny.", "TelePilot is up to date.")) }
+                    if let message = checkResultMessage(available: nil, manual: userRequested) {
+                        panel?.finished(message)
+                        status?(message)
+                    }
                     return
                 }
                 try Task.checkCancellation()
@@ -70,12 +73,18 @@ import AppKit
                     downloadDecision = continuation
                     panel?.offer(version: asset.version, notes: ReleaseNotes.text(asset.notes, language: Localization.language))
                     requestPanel(active: userRequested, operation: operation) {
-                        guard !userRequested else { return }
-                        status?(l("Dostępna wersja \(asset.version). Zmiany i pobieranie znajdziesz w menu Pomoc → Sprawdź aktualizacje.",
-                                  "Version \(asset.version) is available. Choose Help → Check for Updates to review the changes and download it."))
+                        if let message = checkResultMessage(available: asset.version, manual: userRequested) {
+                            status?(message)
+                        }
                     }
                 }
-                guard accepted else { return }
+                guard accepted else {
+                    if !shuttingDown {
+                        status?(l("Pobieranie aktualizacji \(asset.version) odłożone na później.",
+                                  "Download of update \(asset.version) postponed."))
+                    }
+                    return
+                }
                 try Task.checkCancellation()
                 panel?.downloading(version: asset.version)
                 status?(l("Pobieranie aktualizacji \(asset.version)…", "Downloading update \(asset.version)…"))
@@ -129,6 +138,13 @@ import AppKit
                 }
             }
         }
+    }
+
+    static func checkResultMessage(available version: UpdateVersion?, manual: Bool) -> String? {
+        guard let version else { return manual ? l("TelePilot jest aktualny.", "TelePilot is up to date.") : nil }
+        if manual { return l("Dostępna jest wersja \(version).", "Version \(version) is available.") }
+        return l("Dostępna wersja \(version). Zmiany i pobieranie znajdziesz w menu Pomoc → Sprawdź aktualizacje.",
+                 "Version \(version) is available. Choose Help → Check for Updates to review the changes and download it.")
     }
 
     static func failureMessage(_ error: Error) -> String {

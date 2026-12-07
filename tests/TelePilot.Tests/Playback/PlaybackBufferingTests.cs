@@ -306,6 +306,29 @@ public sealed class PlaybackBufferingTests
     }
 
     [Fact]
+    public void HlsCapPreservesMasterForAlternateTracksAndOnlySelectsRemoteVariants()
+    {
+        var variants = HlsVariantResolver.Parse("""
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="sound",NAME="English",URI="audio.m3u8"
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",URI="subs.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="sound"
+            low.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=2000000,SUBTITLES="subs"
+            medium.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,CLOSED-CAPTIONS=NONE
+            high.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000
+            file:///test/variant.m3u8
+            """, Hls);
+        Assert.Equal(3, variants.Count);
+        Assert.Null(HlsVariantResolver.Select(variants, 1));
+        Assert.Null(HlsVariantResolver.Select(variants, 2));
+        Assert.Equal(new Uri(Hls, "high.m3u8"), HlsVariantResolver.Select(variants, 4));
+        Assert.Null(HlsVariantResolver.Select([new(new Uri("file:///test/variant.m3u8"), 1)], 4));
+    }
+
+    [Fact]
     public void RememberedTrackSupportsRenumberingAndDuplicateDescriptions()
     {
         MediaTrack[] repeated = [new(1, MediaTrackKind.Audio, "Audio", null, false), new(7, MediaTrackKind.Audio, "Audio", null, false)];

@@ -20,6 +20,7 @@ public sealed class FileEpgDataSource : IEpgDataSource
     }
 
     public string Description { get; }
+    internal string FullPath => _path;
 
     public ValueTask<Stream> OpenReadAsync(CancellationToken cancellationToken = default)
     {
@@ -81,6 +82,7 @@ public sealed class HttpEpgDataSource : IEpgDataSource
     }
 
     public string Description { get; }
+    internal Uri Location => _uri;
 
     public async ValueTask<Stream> OpenReadAsync(CancellationToken cancellationToken = default)
     {

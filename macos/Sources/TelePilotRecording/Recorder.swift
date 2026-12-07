@@ -16,19 +16,24 @@ public struct RecordingRequest: Codable, Sendable {
     public let bitrate: Int
     public let duration: TimeInterval?
     public let filenameTemplate: String
+    public let audioTrack: RecordingAudioTrack?
     public init(streamURL: URL, channelName: String, programmeTitle: String?, directory: URL,
                 mode: RecordingMode, bitrate: Int = 192, duration: TimeInterval? = nil,
-                filenameTemplate: String = "{date}_{time} - {channel} - {programme}") {
+                filenameTemplate: String = "{date}_{time} - {channel} - {programme}",
+                audioTrack: RecordingAudioTrack? = nil) {
         self.streamURL = streamURL; self.channelName = channelName; self.programmeTitle = programmeTitle
         self.directory = directory; self.mode = mode; self.bitrate = bitrate
-        self.duration = duration; self.filenameTemplate = filenameTemplate
+        self.duration = duration; self.filenameTemplate = filenameTemplate; self.audioTrack = audioTrack
     }
     func validate() throws {
-        guard ["http", "https", "file", "rtsp", "rtmp", "rtmps", "udp", "rtp"].contains(streamURL.scheme?.lowercased() ?? ""),
+        guard Self.supports(streamURL),
               directory.isFileURL, !channelName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               (32...512).contains(bitrate), duration == nil || (duration!.isFinite && duration! > 0) else {
             throw RecordingError.invalidRequest
         }
+    }
+    static func supports(_ url: URL) -> Bool {
+        ["http", "https", "file", "rtsp", "rtmp", "rtmps", "udp", "rtp"].contains(url.scheme?.lowercased() ?? "")
     }
     var fileExtension: String { if case .audio(let format) = mode { return format.rawValue }; return "ts" }
     func baseName(at date: Date) -> String {
@@ -46,13 +51,14 @@ public struct RecordingRequest: Codable, Sendable {
         while name.utf8.count > 180 { name.removeLast() }
         return name.isEmpty ? "nagranie" : name
     }
-    func arguments(output: URL) -> [String] {
-        var args = ["-hide_banner", "-loglevel", "warning", "-rw_timeout", "15000000", "-i",
-                    streamURL.isFileURL ? streamURL.path : streamURL.absoluteString]
+    func arguments(output: URL, resolvedAudioTrack: RecordingAudioTrack? = nil) -> [String] {
+        var args = ["-hide_banner", "-loglevel", "warning", "-abort_on", "empty_output", "-rw_timeout", "15000000",
+                    "-i", streamURL.isFileURL ? streamURL.path : streamURL.absoluteString]
         switch mode {
         case .video: args += ["-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-c", "copy", "-f", "mpegts"]
         case .audio(let format):
-            args += ["-vn", "-map", "0:a:0", "-metadata", "artist=\(channelName)", "-metadata", "title=\(programmeTitle ?? channelName)"]
+            let map = (resolvedAudioTrack ?? audioTrack)?.map ?? "0:a:0"
+            args += ["-vn", "-map", map, "-metadata", "artist=\(channelName)", "-metadata", "title=\(programmeTitle ?? channelName)"]
             switch format {
             case .mp3: args += ["-c:a", "libmp3lame", "-b:a", "\(bitrate)k"]
             case .m4a: args += ["-c:a", "aac", "-b:a", "\(bitrate)k", "-f", "ipod"]
@@ -68,6 +74,7 @@ public struct RecordingRequest: Codable, Sendable {
 
 public enum RecordingError: Error, LocalizedError, Sendable {
     case invalidRequest, alreadyRecording, ffmpegMissing, launchFailed, processFailed(Int32), timedOut, scheduleMissing, invalidSchedule, keychain(Int32), schedulerFailed
+    case noAudioTracks, audioTrackUnavailable
     public var errorDescription: String? {
         switch self {
         case .invalidRequest: "Nieprawidłowe parametry nagrania."
@@ -80,7 +87,35 @@ public enum RecordingError: Error, LocalizedError, Sendable {
         case .invalidSchedule: "Początek musi być w przyszłości, a koniec po początku."
         case .keychain: "Nie można uzyskać dostępu do Pęku kluczy."
         case .schedulerFailed: "Nie udało się zarejestrować zadania launchd."
+        case .noAudioTracks: "Nie znaleziono ścieżek dźwiękowych w transmisji."
+        case .audioTrackUnavailable: "Wybrana ścieżka dźwiękowa nie jest już dostępna lub nie można jej jednoznacznie rozpoznać."
         }
+    }
+}
+
+private final class ProcessCapture: @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var data = Data()
+    private var reachedEnd = false
+
+    init(limit: Int) { self.limit = limit }
+
+    func append(_ chunk: Data) {
+        lock.withLock {
+            if chunk.isEmpty { reachedEnd = true }
+            else { data.append(chunk.prefix(max(0, limit - data.count))) }
+        }
+    }
+
+    func text() async throws -> String {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while !lock.withLock({ reachedEnd }) {
+            guard clock.now < deadline else { throw RecordingError.timedOut }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return lock.withLock { String(decoding: data, as: UTF8.self) }
     }
 }
 
@@ -90,31 +125,39 @@ final class ProcessSession: @unchecked Sendable {
     private let input = Pipe()
     private let output = Pipe()
     private let error = Pipe()
-    private let lock = NSLock()
-    private var captured = Data()
-    init(executable: URL, arguments: [String], captureOutput: Bool = false) throws {
+    private let capturedOutput: ProcessCapture?
+    private let capturedError: ProcessCapture?
+    init(executable: URL, arguments: [String], captureOutput: Bool = false, captureError: Bool = false) throws {
+        capturedOutput = captureOutput ? ProcessCapture(limit: 8192) : nil
+        capturedError = captureError ? ProcessCapture(limit: 512 * 1024) : nil
         process.executableURL = executable; process.arguments = arguments
         process.standardInput = input; process.standardOutput = output; process.standardError = error
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
-            if captureOutput { self?.append(data) }
-        }
-        error.fileHandleForReading.readabilityHandler = { handle in
-            if handle.availableData.isEmpty { handle.readabilityHandler = nil }
-        }
+        Self.drain(output, into: capturedOutput)
+        Self.drain(error, into: capturedError)
         do { try process.run() } catch { close(); throw RecordingError.launchFailed }
     }
-    private func append(_ data: Data) { lock.lock(); defer { lock.unlock() }; captured.append(data.prefix(max(0, 8192 - captured.count))) }
-    func outputText() -> String { lock.lock(); defer { lock.unlock() }; return String(decoding: captured, as: UTF8.self) }
+    private static func drain(_ pipe: Pipe, into capture: ProcessCapture?) {
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            capture?.append(data)
+            if data.isEmpty { handle.readabilityHandler = nil }
+        }
+    }
+    func outputText() async throws -> String { try await capturedOutput?.text() ?? "" }
+    func errorText() async throws -> String { try await capturedError?.text() ?? "" }
     func quit() { if process.isRunning { try? input.fileHandleForWriting.write(contentsOf: Data("q\n".utf8)) } }
     func forceKill() { if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) } }
-    func wait(timeout: TimeInterval? = nil) async throws {
-        let end = timeout.map { Date().addingTimeInterval($0) }
+    func wait(timeout: TimeInterval? = nil, gracefullyOnCancellation: Bool = true) async throws {
+        let clock = ContinuousClock()
+        let end = timeout.map { clock.now.advanced(by: .seconds($0)) }
         while process.isRunning {
-            if let end, Date() >= end { forceKill(); throw RecordingError.timedOut }
+            if let end, clock.now >= end { forceKill(); throw RecordingError.timedOut }
             do { try await Task.sleep(for: .milliseconds(50)) }
-            catch { await stopAfterCancellation(); throw error }
+            catch {
+                if gracefullyOnCancellation { await stopAfterCancellation() }
+                else { forceKill() }
+                throw error
+            }
         }
     }
     func stopAfterCancellation() async {
@@ -154,9 +197,7 @@ public actor Recorder {
         defer { task.close() }
         try await task.wait(timeout: 5)
         guard task.process.terminationStatus == 0 else { throw RecordingError.processFailed(task.process.terminationStatus) }
-        // Give the asynchronous pipe reader its final delivery before inspecting output.
-        try await Task.sleep(for: .milliseconds(50))
-        let line = task.outputText().split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        let line = try await task.outputText().split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         guard line.hasPrefix("ffmpeg version ") else { throw RecordingError.launchFailed }
         return String(line.prefix(250))
     }
@@ -175,6 +216,14 @@ public actor Recorder {
         session?.close(); session = nil
         try request.validate()
         guard let executable = Self.locateFFmpeg(preferred: ffmpegPath) else { throw RecordingError.ffmpegMissing }
+        let resolvedAudioTrack: RecordingAudioTrack?
+        if case .audio = request.mode, let audioTrack = request.audioTrack {
+            let tracks = try await Self.probeAudioTracks(in: request.streamURL, using: executable)
+            resolvedAudioTrack = try audioTrack.resolve(in: tracks)
+        } else {
+            resolvedAudioTrack = nil
+        }
+        try Task.checkCancellation()
         try FileManager.default.createDirectory(at: request.directory, withIntermediateDirectories: true)
         let name = request.baseName(at: Date())
         var output = request.directory.appendingPathComponent("\(name).\(request.fileExtension)")
@@ -182,7 +231,7 @@ public actor Recorder {
         while FileManager.default.fileExists(atPath: output.path) {
             output = request.directory.appendingPathComponent("\(name) (\(suffix)).\(request.fileExtension)"); suffix += 1
         }
-        let task = try ProcessSession(executable: executable, arguments: request.arguments(output: output))
+        let task = try ProcessSession(executable: executable, arguments: request.arguments(output: output, resolvedAudioTrack: resolvedAudioTrack))
         session = task
         do { try await waitForStartup() }
         catch { await task.stopAfterCancellation(); if session === task { session = nil }; task.close(); throw error }

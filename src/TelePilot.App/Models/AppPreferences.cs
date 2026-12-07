@@ -53,7 +53,8 @@ public sealed class RecordingPreferences
 public sealed record FavoriteChannelPreference(
     Guid PlaylistSourceId,
     Guid ChannelId,
-    string ChannelName);
+    string ChannelName,
+    Guid? VariantKey = null);
 
 public sealed record ArchiveSourcePreference(
     Guid PlaylistSourceId,

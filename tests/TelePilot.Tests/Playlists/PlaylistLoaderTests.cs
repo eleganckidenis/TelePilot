@@ -94,6 +94,20 @@ public sealed class PlaylistLoaderTests
             channel.StreamUrl);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.NoContent, "")]
+    [InlineData(HttpStatusCode.OK, "#EXTM3U\n#EXTINF:-1,No stream\n")]
+    public async Task LoadAsync_RejectsAnEmptySuccessfulDownload(HttpStatusCode status, string content)
+    {
+        using var httpClient = new HttpClient(new StubHttpMessageHandler((request, _) =>
+            Task.FromResult(new HttpResponseMessage(status) { RequestMessage = request, Content = new StringContent(content) })));
+        var source = new PlaylistSource(SourceId, "Remote", PlaylistSourceKind.Url, "https://example.invalid/list");
+        var result = await CreateLoader(httpClient).LoadAsync(source, TestContext.Current.CancellationToken);
+
+        Assert.False(result.IsSuccess);
+        Assert.Equal(PlaylistLoadErrorCode.InvalidSource, result.Error?.Code);
+    }
+
     [Fact]
     public async Task LoadAsync_ReturnsSafeHttpErrorWithoutSourceUrl()
     {

@@ -153,6 +153,8 @@ struct OnboardingTests {
         let fieldEditor = controller.window?.fieldEditor(false, for: controller.search)
         #expect(controller.window?.firstResponder === fieldEditor)
 
+        try await exerciseGuideRefresh(controller, directory: root)
+
         if stream != nil {
             let mainWindow = try #require(controller.window)
             mainWindow.makeKeyAndOrderFront(nil)
@@ -410,6 +412,101 @@ struct OnboardingTests {
         controller.updateGroups()
         controller.applyFilter()
         #expect(controller.rows.map(\.id) == [sameName[0].id])
+
+        controller.preferences.favorites = [sameName[0].id, sameName[2].id]
+        controller.selectSection(1)
+        #expect(controller.groupPopup.isHidden)
+        #expect(controller.rows.map(\.id) == [sameName[0].id, sameName[2].id])
+        let addCurrent = try #require(controller.favoritesMenu.items.first)
+        #expect(!controller.validateMenuItem(addCurrent))
+        controller.favoritePlaying()
+        #expect(controller.preferences.favorites.contains(sameName[0].id))
+        controller.selectSection(0)
+        #expect(!controller.groupPopup.isHidden)
+        #expect(controller.rows.map(\.id) == [sameName[0].id])
+
+        controller.groupPopup.selectItem(at: 0)
+        controller.applyFilter()
+        controller.playing = sameName[0]
+        controller.updateVisibility()
+        #expect(controller.validateMenuItem(addCurrent))
+        // A table command issued before the debounce expires must use the new results.
+        controller.search.stringValue = "Music"
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: controller.search))
+        #expect(controller.filterTask != nil)
+        let context = try #require(controller.table.menu)
+        let guideAction = try #require(context.items.first { $0.action == #selector(MainController.showSelectedGuide) })
+        #expect(context.items.contains { $0.action == #selector(MainController.scheduleTableChannel) })
+        #expect(NSApp.sendAction(try #require(guideAction.action), to: guideAction.target, from: guideAction))
+        let openedGuide = try #require(controller.guideWindow?.contentViewController as? GuideBrowser)
+        #expect(openedGuide.channel?.id == sameName[2].id)
+        #expect(controller.filterTask == nil)
+        #expect(controller.selectedChannel?.id == sameName[2].id)
+        #expect(controller.activeChannel?.id == sameName[0].id)
+        controller.guideWindow?.close()
+        controller.playing = nil
+        controller.search.stringValue = ""
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: controller.search))
+        controller.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: controller.search))
+        #expect(controller.filterTask == nil)
+        #expect(controller.rows.count == 3)
+
+        let grouped = [Channel(id: "z", sourceID: guideSource.id, name: "ZZZ", group: "A", streamURL: url),
+                       Channel(id: "b", sourceID: guideSource.id, name: "BBB", group: "AB", streamURL: url),
+                       Channel(id: "a", sourceID: guideSource.id, name: "AAA", group: "A", streamURL: url)]
+        controller.playlists[guideSource.id] = Playlist(channels: grouped)
+        controller.preferences.sortOrder = 2
+        controller.libraryDidChange()
+        #expect(controller.rows.map(\.id) == ["a", "z", "b"])
+    }
+
+    @MainActor
+    private func exerciseGuideRefresh(_ controller: MainController, directory: URL) async throws {
+        let source = try #require(controller.selectedSource)
+        let playlist = try #require(controller.playlists[source.id])
+        let channel = try #require(playlist.channels.first)
+        let first = directory.appendingPathComponent("first.xml")
+        let second = directory.appendingPathComponent("second.xml")
+        func writeGuide(to url: URL, title: String, start: String) throws {
+            let xml = """
+            <tv><channel id="station"><display-name>\(channel.name)</display-name></channel>
+            <programme channel="station" start="\(start) +0000"><title>\(title)</title></programme></tv>
+            """
+            try Data(xml.utf8).write(to: url)
+        }
+        defer {
+            controller.playlists[source.id] = playlist
+            controller.refreshEPG()
+        }
+        try writeGuide(to: first, title: "First cached", start: "20261207100000")
+        try writeGuide(to: second, title: "Second initial", start: "20261207110000")
+        controller.playlists[source.id]?.epgURLs = [first, second]
+        controller.refreshEPG()
+        await controller.epgTask?.value
+        #expect(controller.guide(for: channel).programmes.map(\.title) == ["First cached", "Second initial"])
+
+        try FileManager.default.removeItem(at: first)
+        try writeGuide(to: second, title: "Second refreshed", start: "20261207110000")
+        controller.refreshEPG()
+        await controller.epgTask?.value
+        #expect(controller.guide(for: channel).programmes.map(\.title) == ["First cached", "Second refreshed"])
+
+        try FileManager.default.removeItem(at: second)
+        controller.playlists[source.id]?.epgURLs = [second]
+        controller.refreshEPG()
+        #expect(controller.guide(for: channel).programmes.map(\.title) == ["Second refreshed"])
+        await controller.epgTask?.value
+        #expect(controller.guide(for: channel).programmes.map(\.title) == ["Second refreshed"])
+
+        controller.playlists[source.id]?.epgURLs = [first, second]
+        controller.refreshEPG()
+        await controller.epgTask?.value
+        #expect(controller.guide(for: channel).programmes.map(\.title) == ["Second refreshed"])
+
+        try Data("<tv/>".utf8).write(to: second)
+        controller.refreshEPG()
+        await controller.epgTask?.value
+        #expect(controller.guide(for: channel).programmes.isEmpty)
     }
 
     @MainActor
@@ -514,6 +611,7 @@ struct OnboardingTests {
         guard ProcessInfo.processInfo.environment["TELEPILOT_TEST_EXPECTED_DISPLAY_ASPECT"] != nil else { return }
         let content = try #require(window.contentView)
         let deadline = ContinuousClock.now + .seconds(5)
+        var lastSample = ""
         repeat {
             let bitmap: NSBitmapImageRep
             if !video.requiresSoftwareOutput, #available(macOS 14.4, *) {
@@ -540,19 +638,27 @@ struct OnboardingTests {
                 return hi - lo > 0.18
             }
             let steps = 1...12
-            let sides = [
-                steps.filter { chromatic(1, height * $0 / 13) }.count,
-                steps.filter { chromatic(width - 2, height * $0 / 13) }.count,
-                steps.filter { chromatic(width * $0 / 13, 1) }.count,
-                steps.filter { chromatic(width * $0 / 13, height - 2) }.count
-            ]
+            func edges(inset: Int) -> [Int] {
+                [
+                    steps.filter { chromatic(inset, height * $0 / 13) }.count,
+                    steps.filter { chromatic(width - 1 - inset, height * $0 / 13) }.count,
+                    steps.filter { chromatic(width * $0 / 13, inset) }.count,
+                    steps.filter { chromatic(width * $0 / 13, height - 1 - inset) }.count
+                ]
+            }
+            let sides = edges(inset: 1)
             if sides.allSatisfy({ $0 >= 5 }) {
                 print("Verified synthetic video pixels on all four fullscreen edges: \(sides).")
                 return
             }
+            let middle = steps.filter { chromatic(width * $0 / 13, height / 2) }.count
+            lastSample = "bitmap=\(width)x\(height), edge counts (left/right/top/bottom) at 1px=\(sides), "
+                + "4px=\(edges(inset: 4)), 16px=\(edges(inset: 16)), center row=\(middle), "
+                + "software=\(video.requiresSoftwareOutput), aspect=\(video.requiresSoftwareOutput ? video.softwareDisplayAspect : video.nativeDisplayAspect), "
+                + "surface=\(video.bounds), drawable=\(video.nativeDrawable.frame), renderer=\(video.nativeDrawable.subviews.first?.frame ?? .zero)"
             try await Task.sleep(for: .milliseconds(100))
         } while ContinuousClock.now < deadline
-        Issue.record("Expected colored video pixels along every edge of the full-screen window.")
+        Issue.record("Expected colored video pixels along every edge of the full-screen window. \(lastSample)")
     }
 
     @MainActor

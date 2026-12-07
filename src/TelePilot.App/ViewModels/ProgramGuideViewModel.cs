@@ -24,6 +24,8 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
     private ChannelListItemViewModel? selectedChannel;
     private ProgramItemViewModel? selectedProgram;
     private DateTime? selectedDate;
+    private DateOnly? displayedDate;
+    private string? displayedQuery;
     private string searchText = string.Empty;
     private string statusMessage = T("Wybierz kanał i datę.", "Choose a channel and date.");
     private bool disposed;
@@ -49,9 +51,9 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
         loadCommand = new AsyncRelayCommand(LoadAsync, CanLoad);
         refreshCommand = new AsyncRelayCommand(RefreshAsync);
         playChannelCommand = new AsyncRelayCommand(PlaySelectedChannelAsync, () => SelectedChannel is not null);
-        previousDayCommand = new AsyncRelayCommand(() => ChangeDayAsync(-1), CanLoad);
-        nextDayCommand = new AsyncRelayCommand(() => ChangeDayAsync(1), CanLoad);
-        goToNowCommand = new AsyncRelayCommand(GoToNowAsync, CanLoad);
+        previousDayCommand = new AsyncRelayCommand(() => ChangeDayAsync(-1), () => CanChangeDay(-1));
+        nextDayCommand = new AsyncRelayCommand(() => ChangeDayAsync(1), () => CanChangeDay(1));
+        goToNowCommand = new AsyncRelayCommand(GoToNowAsync, () => SelectedChannel is not null);
         scheduleProgrammeCommand = new AsyncRelayCommand(
             ScheduleSelectedProgrammeAsync,
             () => this.scheduleRecording is not null && SelectedChannel is not null && SelectedProgram is not null);
@@ -196,12 +198,21 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
         var date = DateOnly.FromDateTime(SelectedDate.Value);
         var query = string.IsNullOrWhiteSpace(SearchText) ? null : SearchText.Trim();
 
+        // A date edit alone is not a request. Once submitted, the previous
+        // listing must not remain available to the recording commands.
+        if (displayedDate != date || displayedQuery != query || selectCurrentOnly)
+        {
+            SelectedProgram = null;
+            Programs.Clear();
+        }
         try
         {
             StatusMessage = T("Wczytywanie programu…", "Loading TV guide…");
             var result = await loadPrograms(channel.Id, date, query, token);
             token.ThrowIfCancellationRequested();
 
+            displayedDate = date;
+            displayedQuery = query;
             Programs.Clear();
             foreach (var program in result)
             {
@@ -287,17 +298,21 @@ public sealed class ProgramGuideViewModel : ObservableObject, IDisposable
     private Task GoToNowAsync()
     {
         SelectedDate = DateTime.Today;
+        SearchText = string.Empty;
         return LoadAsync(selectCurrentOnly: true);
     }
 
+    private bool CanChangeDay(int difference) => SelectedChannel is not null && SelectedDate is { } date
+        && (difference < 0 ? date > DateTime.MinValue : date < DateTime.MaxValue.Date);
+
     private async Task ChangeDayAsync(int difference)
     {
-        if (SelectedDate is null)
+        if (!CanChangeDay(difference) || SelectedDate is not { } date)
         {
             return;
         }
 
-        SelectedDate = SelectedDate.Value.AddDays(difference);
+        SelectedDate = date.AddDays(difference);
         await LoadAsync();
     }
 

@@ -17,7 +17,8 @@ public sealed record RecordingScheduleRequest(
     DateTimeOffset Start,
     DateTimeOffset End,
     RecordingMode Mode,
-    string? ProgrammeTitle);
+    string? ProgrammeTitle,
+    RecordingAudioTrack? SelectedAudioTrack = null);
 
 public sealed record ScheduledRecordingEntry(
     Guid Id,
@@ -34,7 +35,8 @@ public sealed record ScheduledRecordingEntry(
     int AudioBitrateKbps,
     string FileNameTemplate,
     ScheduledRecordingStatus Status = ScheduledRecordingStatus.Scheduled,
-    string? LastError = null);
+    string? LastError = null,
+    string? ProtectedSelectedAudioTrack = null);
 
 public sealed class ScheduledRecordingSettings
 {

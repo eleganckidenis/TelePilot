@@ -59,9 +59,17 @@ import AppKit
 @MainActor final class ChannelTable: NSTableView {
     var activate: (() -> Void)?
     var jump: ((String) -> Void)?
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard menu != nil else { return super.menu(for: event) }
+        let clicked = row(at: convert(event.locationInWindow, from: nil))
+        guard clicked >= 0 else { return nil }
+        selectRowIndexes(IndexSet(integer: clicked), byExtendingSelection: false)
+        return super.menu(for: event)
+    }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 109 && event.modifierFlags.contains(.shift), let menu {
-            let row = max(0, selectedRow); menu.popUp(positioning: nil, at: NSPoint(x: 20, y: rect(ofRow: row).midY), in: self); return
+            guard selectedRow >= 0 else { return }
+            menu.popUp(positioning: nil, at: NSPoint(x: 20, y: rect(ofRow: selectedRow).midY), in: self); return
         }
         if event.keyCode == 36 || event.keyCode == 76 { activate?(); return }
         if event.modifierFlags.intersection([.command,.control,.option]).isEmpty,

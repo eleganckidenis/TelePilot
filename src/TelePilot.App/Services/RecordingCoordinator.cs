@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using TelePilot.App.Models;
 using TelePilot.Core.Models;
@@ -19,6 +20,10 @@ public interface IRecordingCoordinator : IAsyncDisposable
         CancellationToken cancellationToken = default);
 
     Task StopAsync(CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<RecordingAudioTrack>> DiscoverAudioTracksAsync(
+        Channel channel, CancellationToken cancellationToken = default) =>
+        Task.FromResult<IReadOnlyList<RecordingAudioTrack>>([]);
 
     Task<ScheduledRecordingEntry> ScheduleAsync(
         Channel channel,
@@ -84,16 +89,7 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
         }
 
         var preferences = preferencesService.Current.Recording;
-        var ffmpeg = await ffmpegLocator.FindAsync(
-            preferences.FfmpegPath,
-            AppContext.BaseDirectory,
-            cancellationToken).ConfigureAwait(false);
-        if (ffmpeg is null)
-        {
-            throw new InvalidOperationException(
-                T("Nie znaleziono FFmpeg. Zainstaluj ponownie TelePilot albo wskaż ffmpeg.exe w Ustawieniach.", "FFmpeg was not found. Reinstall TelePilot or choose ffmpeg.exe in Settings."));
-        }
-
+        var ffmpeg = await FindFfmpegAsync(cancellationToken).ConfigureAwait(false);
         var request = CreateRequest(channel, streamUri, programmeTitle, mode, preferences, DateTimeOffset.Now);
         return await recordingService.StartAsync(ffmpeg.ExecutablePath, request, cancellationToken)
             .ConfigureAwait(false);
@@ -103,6 +99,18 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         return recordingService.StopAsync(cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<RecordingAudioTrack>> DiscoverAudioTracksAsync(
+        Channel channel, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentNullException.ThrowIfNull(channel);
+        if (!Uri.TryCreate(channel.StreamUrl, UriKind.Absolute, out var streamUri))
+            throw new InvalidOperationException(T("Adres strumienia wybranego kanału jest nieprawidłowy.", "The selected channel has an invalid stream address."));
+
+        var ffmpeg = await FindFfmpegAsync(cancellationToken).ConfigureAwait(false);
+        return await FfmpegAudioProbe.DiscoverAsync(ffmpeg.ExecutablePath, streamUri, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<ScheduledRecordingEntry> ScheduleAsync(
@@ -117,6 +125,9 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
         {
             throw new PlatformNotSupportedException(T("Planowanie nagrań przez Harmonogram zadań jest dostępne tylko w Windows.", "Recording scheduling through Task Scheduler is only available on Windows."));
         }
+
+        if (!string.Equals(channel.Id.ToString(), request.ChannelId, StringComparison.Ordinal))
+            throw new ArgumentException(T("Wybrany kanał uległ zmianie.", "The selected channel has changed."), nameof(request));
 
         if (request.End <= request.Start)
         {
@@ -134,6 +145,7 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
         }
 
         var preferences = preferencesService.Current.Recording;
+        var selectedTrack = request.Mode == RecordingMode.AudioOnly ? request.SelectedAudioTrack : null;
         var entry = new ScheduledRecordingEntry(
             Guid.NewGuid(),
             channel.PlaylistSourceId.Value,
@@ -147,7 +159,8 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
             preferences.OutputDirectory,
             preferences.AudioFormat,
             preferences.AudioBitrateKbps,
-            preferences.FileNameTemplate);
+            preferences.FileNameTemplate,
+            ProtectedSelectedAudioTrack: selectedTrack is null ? null : dataProtector.Protect(JsonSerializer.Serialize(selectedTrack)));
 
         await scheduledStore.SaveAsync(entry, cancellationToken).ConfigureAwait(false);
         try
@@ -178,7 +191,7 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
         ObjectDisposedException.ThrowIf(disposed, this);
         var entries = await scheduledStore.GetAllAsync(cancellationToken).ConfigureAwait(false);
         return entries
-            .Where(static entry => entry.Status is ScheduledRecordingStatus.Scheduled or ScheduledRecordingStatus.Recording)
+            .Where(static entry => entry.Status != ScheduledRecordingStatus.Completed)
             .ToArray();
     }
 
@@ -194,12 +207,28 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
             var current = await scheduledStore.GetAsync(id, cancellationToken).ConfigureAwait(false);
             if (current?.Status == ScheduledRecordingStatus.Recording)
                 throw new InvalidOperationException(T("Nie można anulować zadania, które już nagrywa.", "A task that is already recording cannot be canceled."));
+            if (current?.Status == ScheduledRecordingStatus.Failed)
+            {
+                await scheduledStore.RemoveAsync(id, CancellationToken.None).ConfigureAwait(false);
+                return;
+            }
             // If OS task deletion failed last time, allow cleanup to be retried.
             if (current?.Status != ScheduledRecordingStatus.Cancelled)
                 return;
+            canceled = current;
         }
 
-        await taskScheduler.DeleteAsync(id, CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await taskScheduler.DeleteAsync(id, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            // Task Scheduler may already have expired this canceled task.
+            // Retain a retryable row only while there is still time to record.
+            if (canceled.End > DateTimeOffset.Now)
+                throw new ScheduledRecordingCleanupException();
+        }
         await scheduledStore.RemoveAsync(id, CancellationToken.None).ConfigureAwait(false);
     }
 
@@ -228,7 +257,8 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
         string? programmeTitle,
         RecordingMode mode,
         RecordingPreferences preferences,
-        DateTimeOffset startedAt) => new(
+        DateTimeOffset startedAt,
+        RecordingAudioTrack? selectedAudioTrack = null) => new(
             streamUri,
             channel.Name,
             programmeTitle,
@@ -238,11 +268,27 @@ public sealed class RecordingCoordinator : IRecordingCoordinator
             Container: StreamContainer.MpegTransportStream,
             AudioFormat: preferences.AudioFormat,
             LossyBitrateKbps: preferences.AudioBitrateKbps,
-            FileNameTemplate: preferences.FileNameTemplate);
+            FileNameTemplate: preferences.FileNameTemplate,
+            SelectedAudioTrack: mode == RecordingMode.AudioOnly ? selectedAudioTrack : null);
+
+    private async Task<FfmpegInstallation> FindFfmpegAsync(CancellationToken cancellationToken) =>
+        await ffmpegLocator.FindAsync(preferencesService.Current.Recording.FfmpegPath, AppContext.BaseDirectory,
+            cancellationToken).ConfigureAwait(false)
+        ?? throw new InvalidOperationException(
+            T("Nie znaleziono FFmpeg. Zainstaluj ponownie TelePilot albo wskaż ffmpeg.exe w Ustawieniach.", "FFmpeg was not found. Reinstall TelePilot or choose ffmpeg.exe in Settings."));
 
     private void OnProgressChanged(object? sender, RecordingProgress progress)
     {
         ProgressChanged?.Invoke(this, progress);
+    }
+}
+
+internal sealed class ScheduledRecordingCleanupException : InvalidOperationException
+{
+    public ScheduledRecordingCleanupException() : base(T(
+        "Nagranie zostało anulowane. Nie udało się usunąć zadania w Windows. Możesz ponowić usunięcie.",
+        "Recording was canceled. Windows could not remove the task. You can retry removal."))
+    {
     }
 }
 

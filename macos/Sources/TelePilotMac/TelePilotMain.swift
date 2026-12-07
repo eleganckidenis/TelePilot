@@ -26,12 +26,31 @@ import Darwin
         withExtendedLifetime(delegate) {app.run()}
     }
 }
+final class ProfileLock {
+    enum Failure: Error, Equatable { case inUse, unavailable }
+    private let descriptor: Int32
+
+    init(directory: URL) throws {
+        let path = directory.appendingPathComponent("instance.lock").path
+        let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw Failure.unavailable }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let code = errno
+            Darwin.close(fd)
+            throw code == EWOULDBLOCK ? Failure.inUse : Failure.unavailable
+        }
+        descriptor = fd
+    }
+
+    deinit { Darwin.close(descriptor) }
+}
+
 @MainActor final class AppDelegate:NSObject,NSApplicationDelegate {
     let directory:URL
     let usesTestProfile: Bool
     var controller:MainController?
     var pendingImports: [URL] = []
-    var instanceLock:Int32 = -1
+    private var instanceLock: ProfileLock?
     var activateObserver:NSObjectProtocol?
     private var restartRequested = false
     private let termination = ApplicationTermination()
@@ -42,10 +61,16 @@ import Darwin
         self.directory = directory; self.usesTestProfile = usesTestProfile; super.init()
     }
     func applicationDidFinishLaunching(_ notification:Notification){
-        instanceLock = Darwin.open(directory.appendingPathComponent("instance.lock").path,O_CREAT|O_RDWR,0o600)
-        guard instanceLock >= 0,flock(instanceLock,LOCK_EX|LOCK_NB) == 0 else {
+        do { instanceLock = try ProfileLock(directory: directory) }
+        catch ProfileLock.Failure.inUse {
             DistributedNotificationCenter.default().postNotificationName(activationName,object:nil,userInfo:nil,deliverImmediately:true)
             NSApp.terminate(nil);return
+        } catch {
+            NSApp.activate(ignoringOtherApps: true)
+            alert(l("Nie uruchomiono TelePilota", "Could Not Start TelePilot"),
+                  l("Nie można zablokować profilu. Sprawdź dostęp do katalogu danych aplikacji i spróbuj ponownie.",
+                    "Could not lock the profile. Check access to the app’s data folder and try again."))
+            NSApp.terminate(nil); return
         }
         activateObserver = DistributedNotificationCenter.default().addObserver(forName:activationName,object:nil,queue:.main){[weak self] _ in
             Task {@MainActor in self?.controller?.activateWindow();NSApp.activate(ignoringOtherApps:true)}
@@ -112,9 +137,7 @@ import Darwin
             DistributedNotificationCenter.default().removeObserver(activateObserver)
             self.activateObserver = nil
         }
-        if instanceLock >= 0 {
-            flock(instanceLock, LOCK_UN); Darwin.close(instanceLock); instanceLock = -1
-        }
+        instanceLock = nil
     }
     func applicationWillTerminate(_ notification: Notification) { releaseInstance() }
     func application(_ sender: NSApplication, openFiles filenames: [String]) {

@@ -70,9 +70,9 @@ public sealed class WindowsRecordingTaskScheduler : IRecordingTaskScheduler
         var duration = entry.End - entry.Start + TimeSpan.FromMinutes(30);
         var executionLimit = FormattableString.Invariant(
             $"PT{Math.Max(1, (int)Math.Ceiling(duration.TotalMinutes))}M");
-        var startBoundary = entry.Start.ToLocalTime().ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture);
-        var endBoundary = entry.End.AddMinutes(30).ToLocalTime()
-            .ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture);
+        const string boundaryFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'";
+        var startBoundary = entry.Start.ToUniversalTime().ToString(boundaryFormat, CultureInfo.InvariantCulture);
+        var endBoundary = entry.End.AddMinutes(30).ToUniversalTime().ToString(boundaryFormat, CultureInfo.InvariantCulture);
         var workingDirectory = Path.GetDirectoryName(applicationPath) ?? AppContext.BaseDirectory;
 
         return new XDocument(

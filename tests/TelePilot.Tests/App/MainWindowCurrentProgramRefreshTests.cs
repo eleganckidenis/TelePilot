@@ -82,6 +82,22 @@ public sealed class MainWindowCurrentProgramRefreshTests
     }
 
     [AvaloniaFact]
+    public async Task PlaylistRefresh_ContinuesShowingCachedProgrammeWhenGuideIsUnavailable()
+    {
+        using var fixture = new Fixture("Cached show", epgUrls: ["embedded.xml"]);
+        await fixture.ViewModel.InitializeAsync();
+        var item = Assert.Single(fixture.ViewModel.Channels);
+        fixture.Epg.Status = new(EpgServiceState.Failed);
+        fixture.Status.Messages.Clear();
+
+        await fixture.ViewModel.RefreshSourceCommand.ExecuteAsync(null);
+
+        Assert.Same(item, Assert.Single(fixture.ViewModel.Channels));
+        Assert.Equal("Cached show", item.CurrentProgram);
+        Assert.Contains(fixture.Status.Messages, message => message.Contains("kanały są nadal dostępne", StringComparison.Ordinal));
+    }
+
+    [AvaloniaFact]
     public async Task Startup_PublishesPlayableChannelsWhileGuideAndArchiveWaitForEpg()
     {
         using var fixture = new Fixture("Current show", epgUrls: ["embedded.xml"], archiveEnabled: true);
@@ -372,7 +388,7 @@ public sealed class MainWindowCurrentProgramRefreshTests
 
         public IReadOnlyList<string> Sources => [Source];
 
-        public EpgServiceStatus Status { get; } = new(EpgServiceState.Ready);
+        public EpgServiceStatus Status { get; set; } = new(EpgServiceState.Ready);
 
         public async Task SetSourcesAsync(
             IEnumerable<string> sources,

@@ -127,11 +127,12 @@ struct ReleaseUpdate {
             size += 1
             if buffer.count == Self.bufferBytes {
                 try Task.checkCancellation()
-                let now = ProcessInfo.processInfo.systemUptime
-                if now - lastProgress >= 0.2 { progress?(size, asset.size); lastProgress = now }
                 hash.update(data: buffer)
                 try output.write(contentsOf: buffer)
                 buffer.removeAll(keepingCapacity: true)
+                let now = ProcessInfo.processInfo.systemUptime
+                // Report the final byte only once the verified DMG is in place.
+                if size < asset.size && now - lastProgress >= 0.2 { progress?(size, asset.size); lastProgress = now }
             }
         }
         hash.update(data: buffer)

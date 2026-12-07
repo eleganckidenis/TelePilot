@@ -239,8 +239,10 @@ public sealed class XmlTvEpgServiceTests
         Assert.Empty(service.Channels);
     }
 
-    [Fact]
-    public async Task RefreshAsync_KeepsFailedSourcesLastGuideWhenAnotherSourceHasNewData()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Refresh_KeepsFailedSourcesLastGuideWhenAnotherSourceHasNewData(bool configureSourcesAgain)
     {
         const string firstXml = """
             <tv><channel id="one"><display-name>One</display-name></channel>
@@ -257,21 +259,42 @@ public sealed class XmlTvEpgServiceTests
         var one = CreateChannel("One");
         var two = CreateChannel("Two");
         var at = new DateTimeOffset(2026, 7, 30, 10, 15, 0, TimeSpan.Zero);
-        await service.SetSourcesAsync(["first.xml", "second.xml.gz"], new Uri("https://example.invalid/"), token);
+        var baseUri = new Uri("https://example.invalid/");
+        await service.SetSourcesAsync(["first.xml", "second.xml.gz"], baseUri, token);
         Assert.Equal("One cached", service.GetCurrentProgramme(one, at)?.Title);
+        Assert.Equal("Two before", service.GetCurrentProgramme(two, at)?.Title);
 
-        handler.First = "<tv/>trailing garbage"u8.ToArray();
+        handler.First = null;
         handler.Second = Compress(secondXml.Replace("Two before", "Two refreshed", StringComparison.Ordinal));
 
-        Assert.Equal(EpgRefreshResult.Success, await service.RefreshAsync(token));
+        if (configureSourcesAgain)
+        {
+            await service.SetSourcesAsync(["https://example.invalid/first.xml", "second.xml.gz"], baseUri, token);
+        }
+        else
+        {
+            Assert.Equal(EpgRefreshResult.Success, await service.RefreshAsync(token));
+        }
+        Assert.Equal(EpgServiceState.Ready, service.Status.State);
         Assert.NotNull(service.Status.ErrorMessage);
         Assert.Equal("One cached", service.GetCurrentProgramme(one, at)?.Title);
         Assert.Equal("Two refreshed", service.GetCurrentProgramme(two, at)?.Title);
 
-        // A source removed from configuration must not leak into its replacement set.
-        await service.SetSourcesAsync(["second.xml.gz"], new Uri("https://example.invalid/"), token);
+        handler.Second = null;
+        await service.SetSourcesAsync(["second.xml.gz"], baseUri, token);
+        Assert.Equal(EpgServiceState.Failed, service.Status.State);
         Assert.Null(service.GetCurrentProgramme(one, at));
         Assert.Equal("Two refreshed", service.GetCurrentProgramme(two, at)?.Title);
+
+        await service.SetSourcesAsync(["first.xml", "second.xml.gz"], baseUri, token);
+        Assert.Null(service.GetCurrentProgramme(one, at));
+        Assert.Equal("Two refreshed", service.GetCurrentProgramme(two, at)?.Title);
+
+        handler.Second = Compress("<tv/>");
+        await service.SetSourcesAsync(["second.xml.gz"], baseUri, token);
+        Assert.Equal(EpgServiceState.Ready, service.Status.State);
+        Assert.Null(service.GetCurrentProgramme(two, at));
+        Assert.Empty(service.Channels);
     }
 
     [Fact]
@@ -414,24 +437,27 @@ public sealed class XmlTvEpgServiceTests
 
     private sealed class StaticXmlTvHandler(byte[] first, byte[] second) : HttpMessageHandler
     {
-        public byte[] First { get; set; } = first;
-        public byte[] Second { get; set; } = second;
+        public byte[]? First { get; set; } = first;
+        public byte[]? Second { get; set; } = second;
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            byte[] content = request.RequestUri?.AbsolutePath.EndsWith(
+            byte[]? content = request.RequestUri?.AbsolutePath.EndsWith(
                 "second.xml.gz",
                 StringComparison.Ordinal) == true
                 ? Second
                 : First;
-            HttpResponseMessage response = new(HttpStatusCode.OK)
+            HttpResponseMessage response = new(content is null ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK)
             {
-                Content = new ByteArrayContent(content),
                 RequestMessage = request,
             };
+            if (content is not null)
+            {
+                response.Content = new ByteArrayContent(content);
+            }
             return Task.FromResult(response);
         }
     }

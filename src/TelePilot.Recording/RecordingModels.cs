@@ -51,7 +51,19 @@ public sealed record RecordingRequest(
     AudioTrackSelection TrackSelection = AudioTrackSelection.Current,
     int? AudioTrackIndex = null,
     int LossyBitrateKbps = 192,
-    string FileNameTemplate = SafeFileNameGenerator.DefaultTemplate);
+    string FileNameTemplate = SafeFileNameGenerator.DefaultTemplate,
+    RecordingAudioTrack? SelectedAudioTrack = null);
+
+public sealed record RecordingAudioTrack(
+    int StreamIndex,
+    int? TransportStreamId,
+    string? Language,
+    string? Title,
+    string Codec,
+    string? ChannelLayout = null,
+    int? SampleRate = null,
+    int? AudioOrdinal = null,
+    IReadOnlyList<int>? IndistinguishableStreamIndices = null);
 
 public sealed record RecordingProgress(
     RecordingState State,

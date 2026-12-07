@@ -8,7 +8,7 @@
     xmlns:controls="using:TelePilot.App.Controls"
     xmlns:vm="using:TelePilot.App.ViewModels"
     Width="680"
-    Height="610"
+    Height="700"
     MinWidth="580"
     MinHeight="520"
     Title="{x:Static loc:ViewText.ScheduleRecordingTelePilot}"
@@ -17,7 +17,8 @@
     automation:AutomationProperties.AutomationId="schedule-recording-window">
   <Grid Margin="20" RowDefinitions="Auto,*,Auto,Auto" RowSpacing="14" KeyboardNavigation.TabNavigation="Cycle">
     <TextBlock Classes="section-heading" Text="{x:Static loc:ViewText.ScheduleRecording2}" automation:AutomationProperties.HeadingLevel="1" />
-    <StackPanel Grid.Row="1" Spacing="14">
+    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+    <StackPanel Spacing="14">
       <StackPanel>
         <Label Classes="field-label" Content="{x:Static loc:ViewText.Channel}" Target="ChannelPicker" />
         <controls:AccessibleComboBox
@@ -87,7 +88,30 @@
             automation:AutomationProperties.Name="{x:Static loc:ViewText.RecordingMode2}"
             automation:AutomationProperties.AutomationId="schedule-mode" />
       </StackPanel>
+
+      <StackPanel IsVisible="{Binding IsAudioOnly}" Spacing="4">
+        <Label Classes="field-label" Content="{x:Static loc:ViewText.ChooseAudioTrack}" Target="AudioTrackPicker" />
+        <controls:AccessibleComboBox
+            x:Name="AudioTrackPicker"
+            ItemsSource="{Binding AudioTracks}"
+            SelectedItem="{Binding SelectedAudioTrack}"
+            DisplayMemberPath="Name"
+            IsEnabled="{Binding HasAudioTracks}"
+            automation:AutomationProperties.Name="{x:Static loc:ViewText.ChooseAudioTrack}"
+            automation:AutomationProperties.AutomationId="schedule-audio-track" />
+        <TextBlock Text="{Binding AudioTrackStatus}" TextWrapping="Wrap"
+            automation:AutomationProperties.Name="{Binding AudioTrackStatus}"
+            automation:AutomationProperties.LiveSetting="Polite"
+            automation:AutomationProperties.AutomationId="schedule-audio-track-status" />
+        <Button x:Name="RetryAudioTracksButton"
+            Content="{Binding RetryAudioTracksLabel}"
+            Command="{Binding RetryAudioTracksCommand}"
+            IsVisible="{Binding CanRetryAudioTrackDiscovery}"
+            automation:AutomationProperties.Name="{Binding RetryAudioTracksLabel}"
+            automation:AutomationProperties.AutomationId="schedule-audio-track-retry" />
+      </StackPanel>
     </StackPanel>
+    </ScrollViewer>
 
     <TextBlock
         Grid.Row="2"

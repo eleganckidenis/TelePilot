@@ -231,7 +231,10 @@ extension RecordingTests {
     do { try await scheduler.run(item.id); Issue.record("Expired run started") }
     catch { #expect(error is RecordingError) }
     #expect(secrets.count == 0)
-    let remaining = try await scheduler.list(); #expect(remaining.isEmpty)
+    let remaining = try await scheduler.list()
+    #expect(remaining.map(\.failure) == [.expired])
+    try await scheduler.cancel(item.id)
+    #expect(try await scheduler.list().isEmpty)
 }
 
 @Test func testCancelWhileWaitingDoesNotStartRecording() async throws {
@@ -246,6 +249,163 @@ extension RecordingTests {
     try await scheduler.cancel(item.id)
     do { try await run.value; Issue.record("Cancelled run succeeded") } catch { #expect(error is CancellationError) }
     #expect(!FileManager.default.fileExists(atPath: marker.path)); #expect(secrets.count == 0)
+}
+
+
+@Test(arguments: [0, 23])
+func testScheduledEarlyExitRetainsOnlySafeFailureStatus(_ code: Int) async throws {
+    let directory = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let secrets = MemorySecrets()
+    let metadata = directory.appendingPathComponent("metadata")
+    let agents = directory.appendingPathComponent("agents")
+    let scheduler = try RecordingScheduler(directory: metadata, executableURL: URL(fileURLWithPath: "/tmp/TelePilot"),
+                                           agentsDirectory: agents, secrets: secrets, control: FakeAgents())
+    let partial = directory.appendingPathComponent("partial.ts")
+    let script = try executable(directory, body: "echo partial > '\(partial.path)'\necho synthetic-secret >&2\nexit \(code)\n")
+    let item = try await scheduler.schedule(request(directory), start: Date().addingTimeInterval(60),
+                                             end: Date().addingTimeInterval(120), ffmpegPath: script.path)
+    let url = metadata.appendingPathComponent(item.id.uuidString + ".json")
+    let due = ScheduledRecording(id: item.id, channelName: item.channelName,
+                                 start: Date().addingTimeInterval(-2), end: Date().addingTimeInterval(30))
+    try JSONEncoder().encode(due).write(to: url)
+    // Pre-upgrade records lack the optional terminal status and track fields.
+    let legacy = try String(contentsOf: url, encoding: .utf8)
+    #expect(!legacy.contains("audioTrackNumber")); #expect(!legacy.contains("failure"))
+    await #expect(throws: (any Error).self) { try await scheduler.run(item.id) }
+    let rows = try await scheduler.list()
+    #expect(rows.count == 1)
+    #expect(rows.first?.failure == (code == 0 ? .endedEarly : .recording))
+    #expect(secrets.count == 0)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: agents.path).isEmpty)
+    #expect(try String(contentsOf: partial, encoding: .utf8) == "partial\n")
+    let text = try String(contentsOf: url, encoding: .utf8)
+    #expect(!text.contains("synthetic-secret")); #expect(!text.contains("example.invalid"))
+    await #expect(throws: RecordingError.self) { try await scheduler.run(item.id) }
+    try await scheduler.cancel(item.id)
+    #expect(try await scheduler.list().isEmpty)
+}
+
+@Test func testSeparateRunnersShareOneClaimAndObserveCancellation() async throws {
+    let directory = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let secrets = MemorySecrets()
+    let metadata = directory.appendingPathComponent("metadata")
+    let agents = directory.appendingPathComponent("agents")
+    func makeScheduler() throws -> RecordingScheduler {
+        try RecordingScheduler(directory: metadata, executableURL: URL(fileURLWithPath: "/tmp/TelePilot"),
+                               agentsDirectory: agents, secrets: secrets, control: FakeAgents())
+    }
+    let gui = try makeScheduler(), runner = try makeScheduler(), duplicate = try makeScheduler()
+    let marker = directory.appendingPathComponent("started")
+    let script = try executable(directory, body: "echo once >> '\(marker.path)'\nread command\n[ \"$command\" = q ]\n")
+    let item = try await gui.schedule(request(directory), start: Date().addingTimeInterval(60),
+                                      end: Date().addingTimeInterval(120), ffmpegPath: script.path)
+    let due = ScheduledRecording(id: item.id, channelName: item.channelName,
+                                 start: Date().addingTimeInterval(-2), end: Date().addingTimeInterval(20))
+    try JSONEncoder().encode(due).write(to: metadata.appendingPathComponent(item.id.uuidString + ".json"))
+    let run = Task { try await runner.run(item.id) }
+    defer { run.cancel() }
+    let deadline = Date().addingTimeInterval(4)
+    while !FileManager.default.fileExists(atPath: marker.path), Date() < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try #require(FileManager.default.fileExists(atPath: marker.path))
+    do { try await duplicate.run(item.id); Issue.record("Duplicate recording claim succeeded") }
+    catch RecordingError.alreadyRecording {}
+    try await gui.cancel(item.id)
+    await #expect(throws: CancellationError.self) { try await run.value }
+    #expect(try String(contentsOf: marker, encoding: .utf8) == "once\n")
+    #expect(try await gui.list().isEmpty)
+    #expect(secrets.count == 0)
+}
+
+@Test func testCleanupFailureCanBeRetriedAndCannotRestartRecording() async throws {
+    actor FailingOnce: LaunchAgentControl {
+        var first = true
+        func register(plist: URL) async throws {}
+        func unregister(id: UUID) async throws {
+            if first { first = false; throw RecordingError.schedulerFailed }
+        }
+    }
+    let directory = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let secrets = MemorySecrets()
+    let metadata = directory.appendingPathComponent("metadata")
+    let scheduler = try RecordingScheduler(directory: metadata, executableURL: URL(fileURLWithPath: "/tmp/TelePilot"),
+        agentsDirectory: directory.appendingPathComponent("agents"), secrets: secrets, control: FailingOnce())
+    let item = try await scheduler.schedule(request(directory), start: Date().addingTimeInterval(60),
+                                             end: Date().addingTimeInterval(120))
+    try Data("corrupt".utf8).write(to: metadata.appendingPathComponent(UUID().uuidString + ".json"))
+    #expect(try await scheduler.list().map(\.id) == [item.id])
+    await #expect(throws: RecordingError.self) { try await scheduler.cancel(item.id) }
+    #expect(try await scheduler.list().first?.failure == .cleanup)
+    #expect(secrets.count == 0)
+    await #expect(throws: RecordingError.self) { try await scheduler.run(item.id) }
+    try await scheduler.cancel(item.id)
+    #expect(try await scheduler.list().isEmpty)
+}
+
+@Test(arguments: [true, false])
+func testScheduledAudioRevalidatesProtectedSelectorAfterReopening(_ available: Bool) async throws {
+    let directory = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+    let secrets = MemorySecrets()
+    let metadata = directory.appendingPathComponent("metadata")
+    let agents = directory.appendingPathComponent("agents")
+    func makeScheduler() throws -> RecordingScheduler {
+        try RecordingScheduler(directory: metadata, executableURL: URL(fileURLWithPath: "/tmp/TelePilot"),
+                               agentsDirectory: agents, secrets: secrets, control: FakeAgents())
+    }
+    let marker = directory.appendingPathComponent("map")
+    let language = available ? "eng" : "deu"
+    let script = try executable(directory, body: """
+    for arg do
+      if [ "$arg" = "-nostdin" ]; then
+        echo 'Input #0, hls, from synthetic:' >&2
+        echo ' Stream #0:0[0x0](\(language)): Audio: aac (LC), 44100 Hz, stereo, fltp' >&2
+        echo '   comment : synthetic-private-title' >&2
+        echo ' Stream #0:1[0x1](pol): Audio: aac (LC), 48000 Hz, mono, fltp' >&2
+        exit 1
+      fi
+      if [ "$arg" = "-map" ]; then echo "$2" > '\(marker.path)'; fi
+      shift
+    done
+    read command
+    [ "$command" = q ]
+    """)
+    let track = try #require(RecordingAudioTrack.parse("""
+    Input #0, hls, from 'https://example.invalid/master.m3u8':
+      Stream #0:0(pol): Audio: aac, 48000 Hz, stereo, fltp
+      Stream #0:1(eng): Audio: aac, 48000 Hz, stereo, fltp
+          Metadata:
+            title : synthetic-private-title
+    """).last)
+    let source = request(directory)
+    let recording = RecordingRequest(streamURL: source.streamURL, channelName: source.channelName,
+        programmeTitle: nil, directory: directory, mode: .audio(.mp3), audioTrack: track)
+    let gui = try makeScheduler()
+    let item = try await gui.schedule(recording, start: Date().addingTimeInterval(60),
+                                      end: Date().addingTimeInterval(120), ffmpegPath: script.path)
+    let url = metadata.appendingPathComponent(item.id.uuidString + ".json")
+    let publicRow = try String(contentsOf: url, encoding: .utf8)
+    #expect(item.audioTrackNumber == 2)
+    #expect(!publicRow.contains("synthetic-private-title")); #expect(!publicRow.contains("synthetic-secret"))
+    let due = ScheduledRecording(id: item.id, channelName: item.channelName, start: Date().addingTimeInterval(-2),
+                                 end: Date().addingTimeInterval(2), mode: item.mode, audioTrackNumber: item.audioTrackNumber)
+    try JSONEncoder().encode(due).write(to: url)
+    let runner = try makeScheduler()
+    if available {
+        try await runner.run(item.id)
+        // The selected language moved from the second audio stream to the first.
+        #expect(try String(contentsOf: marker, encoding: .utf8) == "0:a:0\n")
+        #expect(try await gui.list().isEmpty)
+    } else {
+        await #expect(throws: RecordingError.self) { try await runner.run(item.id) }
+        #expect(!FileManager.default.fileExists(atPath: marker.path))
+        let rows = try await gui.list()
+        #expect(rows.first?.failure == .audioTrackUnavailable)
+        #expect(rows.first?.audioTrackNumber == 2)
+        #expect(try !String(contentsOf: url, encoding: .utf8).contains("synthetic-private-title"))
+    }
+    #expect(secrets.count == 0)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: agents.path).isEmpty)
 }
 
 @Test func testProcessCancellationSendsGracefulQuit() async throws {

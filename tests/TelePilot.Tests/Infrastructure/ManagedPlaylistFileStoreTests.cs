@@ -1,5 +1,6 @@
 using TelePilot.Core.Models;
 using TelePilot.Infrastructure;
+using TelePilot.Playlists;
 
 namespace TelePilot.Tests.Infrastructure;
 
@@ -104,7 +105,7 @@ public sealed class ManagedPlaylistFileStoreTests
             Directory.CreateDirectory(originalsDirectory);
             Directory.CreateDirectory(ManagedDirectory);
             Policy = new ManagedPlaylistFilePolicy(ManagedDirectory, maximumFileBytes);
-            Store = new ManagedPlaylistFileStore(Policy);
+            Store = new ManagedPlaylistFileStore(Policy, new M3uPlaylistParser());
         }
 
         public string ManagedDirectory { get; }

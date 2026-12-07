@@ -86,7 +86,7 @@ extension MainController {
             do {
                 let update = try await self.repository.refresh(source, reusing: self.playlists[source.id])
                 if update.changed {
-                    self.playlists[source.id] = update.playlist
+                    self.applyRefreshedPlaylist(update.playlist, source: source.id)
                     self.libraryDidChange()
                 }
                 self.refreshEPG()
@@ -94,6 +94,15 @@ extension MainController {
             } catch is CancellationError { self.reportCancelledPlaylistTask() }
             catch { self.setPlaylistStatus(l("Nie udało się odświeżyć playlisty. Zachowano poprzednią listę.",
                                              "Could not refresh the playlist. The previous list is still available.")) }
+        }
+    }
+    func applyRefreshedPlaylist(_ playlist: Playlist, source: UUID) {
+        let reconciled = FavoriteReconciliation.reconcile(preferences.favorites, source: source,
+            previous: playlists[source]?.channels ?? [], current: playlist.channels)
+        playlists[source] = playlist
+        if preferences.favorites != reconciled {
+            preferences.favorites = reconciled
+            savePreferences()
         }
     }
     func reportCancelledPlaylistTask() {
@@ -113,11 +122,12 @@ extension MainController {
             guard !self.sources.contains(where: { $0.id == source.id }) else { return }
             let ids = Set(self.playlists.removeValue(forKey: source.id)?.channels.map(\.id) ?? [])
             self.preferences.favorites.subtract(ids)
+            self.preferences.favorites = self.preferences.favorites.filter { !$0.hasPrefix(source.id.uuidString + ":") }
             self.preferences.catchUpProfiles[source.id.uuidString] = nil
             self.preferences.selectedPlaylistID = self.selectedSource?.id
             self.savePreferences()
             self.guides[source.id] = nil
-            self.guideSourceURLs[source.id] = nil
+            self.guideDocuments[source.id] = nil
             self.libraryDidChange()
             self.refreshEPG()
             if removedCleanly { self.setPlaylistStatus(l("Usunięto playlistę.", "Playlist removed.")) }
@@ -135,35 +145,44 @@ extension MainController {
         epgTask?.cancel()
         epgGeneration += 1
         let generation = epgGeneration
-        let sources = sources; let playlists = playlists
+        let playlists = playlists
         let external = preferences.externalEPG.flatMap { URL(string: $0) }
-        let hasGuideURLs = sources.contains { external != nil || !(playlists[$0.id]?.epgURLs.isEmpty ?? true) }
-        if !hasGuideURLs && guides.isEmpty {
-            guideSourceURLs.removeAll()
+        let configuration = sources.map { source in
+            (id: source.id, urls: external.map { [$0] } ?? playlists[source.id]?.epgURLs ?? [])
+        }
+        let configuredURLs = Dictionary(uniqueKeysWithValues: configuration.map { ($0.id, $0.urls) })
+        var removedDocuments = false
+        for (id, documents) in guideDocuments {
+            let urls = configuredURLs[id] ?? []
+            let activeURLs = Set(urls)
+            let retained = documents.filter { activeURLs.contains($0.key) }
+            guard retained.count != documents.count else { continue }
+            guideDocuments[id] = retained.isEmpty ? nil : retained
+            guides[id] = Self.mergeGuideDocuments(urls.compactMap { retained[$0] })
+            removedDocuments = true
+        }
+        if removedDocuments { reloadGuideViews() }
+        guard configuration.contains(where: { !$0.urls.isEmpty }) else {
             epgTask = nil
             return
         }
         epgTask = Task {
             var updatedGuides = guides
-            var updatedURLs = guideSourceURLs
+            var updatedDocuments = guideDocuments
             var failures = 0; var loaded = 0; var programmeCount = 0
             var oversized = false
-            if hasGuideURLs {
-                setStatus(l("Wczytywanie programu TV…", "Loading TV Guide…"))
-            }
-            for source in sources {
+            setStatus(l("Wczytywanie programu TV…", "Loading TV Guide…"))
+            for (id, urls) in configuration {
                 guard !Task.isCancelled, generation == epgGeneration else { return }
-                var programmes: [Programme] = []; var names: [String: [String]] = [:]
-                var successful = false
-                let urls = external.map { [$0] } ?? playlists[source.id]?.epgURLs ?? []
+                var documents = updatedDocuments[id] ?? [:]
+                var refreshed = false
                 for url in urls {
                     do {
-                        let guide = try await EPGLoader.load(from: url, matching: playlists[source.id]?.channels ?? [])
+                        let guide = try await EPGLoader.load(from: url, matching: playlists[id]?.channels ?? [])
                         try Task.checkCancellation()
                         guard generation == epgGeneration else { return }
-                        successful = true; loaded += 1
-                        programmes.append(contentsOf: guide.programmes)
-                        names.merge(guide.channelNames, uniquingKeysWith: { Array(Set($0 + $1)) })
+                        documents[url] = guide
+                        refreshed = true; loaded += 1
                     } catch is CancellationError { return }
                     catch {
                         failures += 1
@@ -171,22 +190,16 @@ extension MainController {
                     }
                 }
                 guard !Task.isCancelled, generation == epgGeneration else { return }
-                if successful {
-                    updatedGuides[source.id] = TVGuide(programmes: programmes, channelNames: names)
-                    updatedURLs[source.id] = urls
-                } else if urls.isEmpty || updatedURLs[source.id] != urls {
-                    // A changed source must not show the old provider's programmes.
-                    updatedGuides[source.id] = nil
-                    updatedURLs[source.id] = urls.isEmpty ? nil : urls
+                if refreshed {
+                    updatedDocuments[id] = documents
+                    updatedGuides[id] = Self.mergeGuideDocuments(urls.compactMap { documents[$0] })
                 }
-                // Preserve the last successful guide when the same source temporarily fails.
-                programmeCount += updatedGuides[source.id]?.programmes.count ?? 0
+                programmeCount += updatedGuides[id]?.programmes.count ?? 0
             }
             guard !Task.isCancelled, generation == epgGeneration else { return }
             guides = updatedGuides
-            guideSourceURLs = updatedURLs
-            table.reloadData(); archiveBrowser.reloadProgrammes()
-            (guideWindow?.contentViewController as? GuideBrowser)?.reloadProgrammes()
+            guideDocuments = updatedDocuments
+            reloadGuideViews()
             if failures > 0 {
                 let retained = programmeCount > 0 ? l(" Zachowano ostatni dostępny program.", " The last available guide was kept.") : ""
                 if loaded > 0 { setStatus(l("Wczytano program TV: \(programmeCount) audycji. Część źródeł EPG jest niedostępna.", "TV guide loaded with \(programmeCount) programmes. Some guide sources are unavailable.")) }
@@ -195,22 +208,48 @@ extension MainController {
             } else if loaded > 0 { setStatus(l("Wczytano program TV: \(programmeCount) audycji.", "TV guide loaded. Programmes: \(programmeCount).")) }
         }
     }
+    private static func mergeGuideDocuments(_ documents: [TVGuide]) -> TVGuide? {
+        guard let first = documents.first else { return nil }
+        guard documents.count > 1 else { return first }
+        var programmes: [Programme] = []
+        var names: [String: [String]] = [:]
+        for document in documents {
+            programmes.append(contentsOf: document.programmes)
+            names.merge(document.channelNames, uniquingKeysWith: { Array(Set($0 + $1)) })
+        }
+        return TVGuide(programmes: programmes, channelNames: names)
+    }
+    private func reloadGuideViews() {
+        table.reloadData(); archiveBrowser.reloadProgrammes()
+        (guideWindow?.contentViewController as? GuideBrowser)?.reloadProgrammes()
+    }
     @objc func showGuide() {
+        if listShown && section != 2 && window?.firstResponder === table {
+            showSelectedGuide()
+        } else { presentGuide(selecting: activeChannel?.id) }
+    }
+    @objc func showSelectedGuide() {
+        guard let channel = tableActionChannel() else { return }
+        presentGuide(selecting: channel.id)
+    }
+    private func presentGuide(selecting id: String?) {
         let g = GuideBrowser(owner: self, archive: false)
         let w = NSWindow(contentViewController: g); w.title = l("Program telewizyjny", "TV Guide"); w.setContentSize(NSSize(width: 900,height: 650))
         w.styleMask.insert([.resizable,.closable]); w.center()
-        guideWindow = NSWindowController(window: w); guideWindow?.showWindow(nil); g.reloadChannels(select: activeChannel?.id)
+        guideWindow = NSWindowController(window: w); guideWindow?.showWindow(nil); g.reloadChannels(select: id)
         w.makeFirstResponder(g.channelPopup)
     }
     @objc func toggleFavorite() {
-        guard let c = selectedChannel ?? playing else { return }
+        guard let c = tableActionChannel() else { return }
         if preferences.favorites.contains(c.id) { preferences.favorites.remove(c.id) } else { preferences.favorites.insert(c.id) }
         savePreferences(); applyFilter(); updateFavoritesMenu()
         setStatus(preferences.favorites.contains(c.id) ? l("Dodano do ulubionych: \(c.name).", "Added to favorites: \(c.name).") : l("Usunięto z ulubionych: \(c.name).", "Removed from favorites: \(c.name)."))
     }
     @objc func favoritePlaying() {
-        guard let c = playing else { toggleFavorite(); return }
-        preferences.favorites.insert(c.id); savePreferences(); updateFavoritesMenu(); setStatus(l("Dodano do ulubionych: \(c.name).", "Added to favorites: \(c.name)."))
+        guard let c = playing else { return }
+        preferences.favorites.insert(c.id); savePreferences()
+        if section == 1 { applyFilter() }
+        updateFavoritesMenu(); setStatus(l("Dodano do ulubionych: \(c.name).", "Added to favorites: \(c.name)."))
     }
     @objc func manageFavorites() {
         let channels = favoriteChannels
