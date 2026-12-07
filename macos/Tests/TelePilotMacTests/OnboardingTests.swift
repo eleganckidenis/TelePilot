@@ -620,6 +620,8 @@ struct OnboardingTests {
                 let own = try #require(shareable.windows.first { $0.windowID == CGWindowID(window.windowNumber) })
                 let filter = SCContentFilter(desktopIndependentWindow: own)
                 let configuration = SCStreamConfiguration()
+                // Automatic framing can pad the window capture with transparent margins.
+                configuration.sourceRect = CGRect(origin: .zero, size: filter.contentRect.size)
                 configuration.width = Int(content.bounds.width)
                 configuration.height = Int(content.bounds.height)
                 configuration.showsCursor = false
