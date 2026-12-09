@@ -24,11 +24,13 @@ Instalacja w Windows wymaga uprawnień administratora. Instalatory Windows nie s
 2. Dodaj listę odtwarzania z pliku lub adresu internetowego. Przy pierwszym uruchomieniu **Menedżer playlist** otworzy się automatycznie. Później znajdziesz go w menu **Plik**.
 3. Wybierz kanał i naciśnij **Enter**. Skróty klawiaturowe znajdziesz w menu **Pomoc**.
 
-### Odtwarzanie i głośność
-
-TelePilot automatycznie dostosowuje buforowanie do połączenia. Jeśli transmisja się skończy lub sześć prób wznowienia połączenia się nie powiedzie, program wróci do listy kanałów.
+### Głośność
 
 W wydaniu 2.1.8 w **ustawieniach odtwarzania w Windows** możesz zwiększyć maksymalną głośność ze 100% do 200%. Samo włączenie tej opcji nie zmienia bieżącej głośności. Zwiększaj ją stopniowo, zwłaszcza w słuchawkach.
+
+### Buforowanie i utrata połączenia
+
+TelePilot automatycznie dostosowuje buforowanie do połączenia. Jeśli transmisja się skończy lub sześć prób wznowienia połączenia się nie powiedzie, program wróci do listy kanałów.
 
 ### Aktualizacje
 
@@ -40,7 +42,9 @@ Starsze wersje, w tym 2.0.2, pokazują powiadomienie dopiero po pobraniu całego
 
 ## English
 
-TelePilot is a free, keyboard-friendly IPTV player for Windows and Mac. Use your own M3U or M3U8 playlists to watch live TV, browse the programme guide, save favourites and record shows. Catch-up is available when your IPTV provider supports it.
+TelePilot is a free, keyboard-friendly IPTV player for Windows and Mac. You can watch live TV, browse the programme guide, save favourites and record shows. Catch-up is available when your IPTV provider supports it.
+
+TelePilot does not provide channels, playlists or IPTV subscriptions. You need your own M3U or M3U8 playlist to watch TV.
 
 ### Install
 
@@ -56,14 +60,18 @@ The Windows installer is unsigned. The Mac app is signed ad hoc and has no Apple
 2. In **File → Playlist Manager**, add a playlist from a file or web address. This window opens automatically the first time you use TelePilot.
 3. Choose a channel and press **Enter**. See **Help** for keyboard shortcuts.
 
-TelePilot checks for a new release at startup. You can also use **Help → Check for Updates**. When an update is available, the window shows the version and release notes before you choose **Download** or **Later**. TelePilot verifies the downloaded installer and lets you cancel or retry the transfer. On Mac, click **OK** when the download is ready to open the disk image and quit TelePilot.
-
-Older versions, including 2.0.2, show a notification only after downloading the complete installer. If no notification appears, you can install the latest version from the [download page](https://github.com/eleganckidenis/TelePilot/releases/latest).
+### Volume
 
 In release 2.1.8 on Windows, playback settings let you raise the volume limit from 100% to 200%. Enabling the option does not change the current volume. Increase it gradually, especially when using headphones.
 
+### Buffering and connection loss
+
 Network buffering adjusts automatically to playback conditions. When a stream ends or six reconnection retries fail, TelePilot returns to the channel list.
 
-TelePilot does not provide channels, playlists or IPTV subscriptions.
+### Updates
+
+TelePilot checks for a new release at startup. You can also use **Help → Check for Updates**. When an update is available, the window shows the version and release notes before you choose **Download** or **Later**. TelePilot verifies the downloaded installer and lets you cancel or retry the transfer. On Mac, click **OK** when the download is ready to open the disk image and quit TelePilot.
+
+Older versions, including 2.0.2, show a notification only after downloading the complete installer. If no notification appears, you can install the latest version from the [download page](https://github.com/eleganckidenis/TelePilot/releases/latest).
 
 [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/eleganckidenis/TelePilot/issues) · [License](LICENSE) · [Support development](https://revolut.me/michao077)
