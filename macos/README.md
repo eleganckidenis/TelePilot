@@ -1,6 +1,6 @@
 # TelePilot for macOS
 
-[English instructions](../README.md) · [Instrukcja po polsku](../README.pl.md)
+[English instructions](../README.md#english) · [Instrukcja po polsku](../README.pl.md)
 
 TelePilot runs on Apple Silicon Macs with macOS 14 or later. Open the DMG from the [latest release](https://github.com/eleganckidenis/TelePilot/releases/latest) and drag TelePilot to Applications.
 
